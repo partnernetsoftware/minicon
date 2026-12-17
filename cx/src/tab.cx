@@ -49,10 +49,9 @@ int mc_tab_start(mc_tab *t, int id, int parent, char **argv, const char *cwd, in
     mc_tab_basename(argv[0], t->name, (int)sizeof t->name);
     r = sy_pty_open(&t->master, slave_name, (int)sizeof slave_name);
     if (r < 0) { snprintf(err, (size_t)errcap, "pty open failed: %s", strerror(-r)); t->master = -1; return r; }
-    /* A pseudo console has no slave: the spawn takes the master (G1). G23: std cannot open a
-       POSIX slave with O_NOCTTY yet; the open only takes a controlling terminal when the host
-       is a session leader without one, and the host never calls setsid. */
-    slave = !strcmp(sy_os_name(), "windows") ? MC_TAB_NO_SLAVE : sy_open(slave_name, O_RDWR, 0);
+    /* A pseudo console has no slave: the spawn takes the master (G1). POSIX opens the slave
+       without making it the host's controlling terminal (sy_pty_slave, G23). */
+    slave = !strcmp(sy_os_name(), "windows") ? MC_TAB_NO_SLAVE : sy_pty_slave(slave_name);
     if (slave < 0 && slave != MC_TAB_NO_SLAVE) {
         snprintf(err, (size_t)errcap, "pty slave open failed: %s", strerror(-slave));
         sy_close(t->master); t->master = -1;

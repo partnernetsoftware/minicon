@@ -60,8 +60,8 @@ cx.com cx/tests/parity.cx -- --bin /tmp/minicon-cx --dir /tmp/pv --cx --vt cx/te
 `--cx` compares the traces in `cx-deviations.tsv` with `expected-cx/` and reports `known-gaps.tsv`
 traces as KNOWN. The M1 build has no window: `attach-gui` answers `"attached": false` and
 `new-tab` works without it; window verbs (`screenshot-pane`, `send-ui-*`, ...) refuse.
-Known gap G23: std cannot open a pty slave with `O_NOCTTY`, so do not start the host as a session
-leader (`setsid minicon ...`): the first tab's terminal would become the host's.
+Tabs open their pty slave with `sy_pty_slave` (O_NOCTTY, G23), so a host started as a session
+leader (`setsid minicon ...`) keeps no controlling terminal.
 
 cx build of the screen model: `cx.com cx/tests/vt-replay.cx -- cx/tests/vt [NAME...]`.
 

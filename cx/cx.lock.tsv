@@ -1,5 +1,4 @@
 # MiniCon cx build pin: the cx.com release and the cx-pkgs commit it builds against.
-# cx-pkgs 4470643 = lane/claude/g3-winpipe (Windows named pipes + sy_poll over ConPTY/pipe fds, G3) on main adf3832
-# (G1 ConPTY, G22, G24). Back to a main commit once G3 merges (first .137 std.lock bump).
+# cx-pkgs 2d33be3 = main with G3 (Windows named pipes), G23 (sy_pty_slave), pkgs/font, pkgs/gui, pkgs/png.
 cx	0.5.136
-cx-pkgs	4470643744aec56df257b070238e49963ca4e2d6
+cx-pkgs	2d33be387223ecdfdd2314152c0c2d1dad050a65
