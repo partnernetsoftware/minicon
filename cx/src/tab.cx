@@ -75,7 +75,14 @@ int mc_tab_start(mc_tab *t, int id, int parent, char **argv, const char *cwd, in
         else
             snprintf(err, (size_t)errcap, "%s: PTY spawn failed (pty_spawn_failed): %s", argv[0], strerror(-r));
         sy_close(t->master); t->master = -1;
-        return r;
+        if (slave != MC_TAB_NO_SLAVE) return r;
+        /* Windows: ConPTY starts first in Rust, so a program that cannot start is a tab whose
+           child exited at once (Rust measured exit 251; here 1) and the host stays up. */
+        t->scr = vt_screen_new(rows, cols, MC_TAB_SCROLLBACK);
+        if (!t->scr) return -ENOMEM;
+        t->exit_known = 1; t->exit_code = 1;
+        t->used = 1;
+        return 0;
     }
     sy_fd_nonblock(t->master, 1);
     sy_fd_cloexec(t->master, 1);
