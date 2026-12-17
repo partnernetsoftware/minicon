@@ -61,7 +61,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
             --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
-            --dir "$RUNNER_TEMP/parity-cx" cx/tests/parity/cases/*.case
+            --dir "$RUNNER_TEMP/parity-cx" cx/tests/parity/cases/*.case cx/tests/parity/cases-cx/*.case
       - name: VT trace corpus against the cx build
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \

@@ -212,12 +212,12 @@ static int mc_screen_has(mc_tab *t, const char *text) {
 
 static const char *mc_cli_usage =
     "usage: minicon cli [--control ENDPOINT] <list-tabs|close-window|detach-gui|attach-gui|new-tab|"
-    "select-tab|close-tab|capture-pane|send-text|send-paste|send-keys|wait-text|wait-tab-exit> ...\n"
+    "resize-window|select-tab|close-tab|capture-pane|send-text|send-paste|send-keys|wait-text|wait-tab-exit> ...\n"
     "       --control is required unless MINICON_CONTROL is set\n"
     "       --target self uses this Console child's MINICON_TAB_ID\n";
 
 static const char *mc_cli_windowed[] = {
-    "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer", "resize-window", "screenshot-pane",
+    "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer", "screenshot-pane",
     "send-ui-ime", "send-ui-keys", "send-ui-mouse", "send-mouse", "send-wheel", 0
 };
 
@@ -225,7 +225,7 @@ static const char *mc_cli_windowed[] = {
    --output; the rest are positional. Returns the positional count, -1 after an error. */
 typedef struct {
     const char *target, *parent, *file, *output;
-    long timeout_ms, max_bytes;
+    long timeout_ms, max_bytes, cols, rows, width, height;
     int npos;
     char *pos[64];
 } mc_opts;
@@ -245,6 +245,10 @@ static int mc_cli_opts(mc_req *q, mc_opts *o) {
         else if (!strcmp(a, "--output")) slot = &o->output;
         else if (!strcmp(a, "--timeout-ms")) num = &o->timeout_ms;
         else if (!strcmp(a, "--max-bytes")) num = &o->max_bytes;
+        else if (!strcmp(a, "--cols")) num = &o->cols;
+        else if (!strcmp(a, "--rows")) num = &o->rows;
+        else if (!strcmp(a, "--width")) num = &o->width;
+        else if (!strcmp(a, "--height")) num = &o->height;
         else if (a[0] == '-' && a[1] == '-' && a[2]) { mc_fail(q, "cli", "unexpected argument \"%s\"", a); return -1; }
         else { if (o->npos < 64) o->pos[o->npos++] = a; continue; }
         if (i + 1 >= q->argc) { mc_fail(q, "cli", "%s needs a value", a); return -1; }
@@ -289,6 +293,22 @@ static int mc_cli(mc_req *q, mc_conn *c) {
         }
     if (mc_cli_opts(q, &o) < 0) return 1;
     if (!strcmp(verb, "list-tabs")) { mc_cli_list_tabs(q); return 1; }
+    if (!strcmp(verb, "resize-window")) {
+        /* Rust takes the window's pixel size. With no window, this build takes the terminal
+           size in cells instead and applies it to every tab. */
+        if (o.width || o.height) {
+            mc_fail(q, "cli", "resize-window --width/--height needs a window; this build has none yet (plan M3): use --cols N --rows N");
+            return 1;
+        }
+        if (o.cols < 1 || o.rows < 1 || o.cols > 4096 || o.rows > 4096) {
+            mc_fail(q, "cli", "resize-window needs --cols N --rows N (1 to 4096) in this build");
+            return 1;
+        }
+        mc_h.cols = (int)o.cols; mc_h.rows = (int)o.rows;
+        for (i = 0; i < mc_h.ntabs; i++) mc_tab_resize(&mc_h.tabs[i], mc_h.rows, mc_h.cols);
+        mc_buf_fmt(q->out, "{\n  \"cols\": %d,\n  \"rows\": %d\n}\n", mc_h.cols, mc_h.rows);
+        return 1;
+    }
     if (!strcmp(verb, "attach-gui")) {
         /* No window backend in M1: every session already runs detached, so attaching changes
            nothing and new-tab works without it. */

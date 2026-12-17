@@ -31,6 +31,7 @@ static const char *mc_help_more =
     "  ENDPOINT is unix:PATH in this build.\n"
     "  minicon cli --control unix:$TMPDIR/minicon-test/control.sock list-tabs\n"
     "  ... list-tabs | close-window | detach-gui | attach-gui\n"
+    "  ... resize-window --cols N --rows N   (cells: there is no window to size in pixels)\n"
     "  ... new-tab [--parent TAB]\n"
     "  ... select-tab --target TAB | close-tab --target TAB\n"
     "  ... capture-pane [--target TAB] [--max-bytes N] [--output PATH]\n"
@@ -100,5 +101,6 @@ int main(int argc, char **argv) {
     if (!shell_argv[0][0]) shell_argv[0] = "/bin/sh";
     shell_argv[1] = 0;
     if (sy_self_path(self, (int)sizeof self) < 0) self[0] = 0;
-    return mc_host_run(control, prog ? prog : shell_argv, shell_argv, cwd, rows, cols, snapshot, self[0] ? self : 0);
+    /* new-tab starts what the first tab started, as Rust MiniCon does */
+    return mc_host_run(control, prog ? prog : shell_argv, prog ? prog : shell_argv, cwd, rows, cols, snapshot, self[0] ? self : 0);
 }

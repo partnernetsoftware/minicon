@@ -23,6 +23,7 @@ Rules for this directory:
 | `cxroot.tsv` | module roots (`P` rows resolve in `CX_PKGS`) |
 | `tests/parity.cx` | parity driver: runs case scripts against any MiniCon binary through `minicon cli` |
 | `tests/parity/cases/*.case` | ported cases (`s*` headless, `g*` need an attached window); Unix shell |
+| `tests/parity/cases-cx/*.case` | cx-only cases: Rust 0.2.26 fails them through the public CLI (`s20`: close-tab leaves a background child running) or cannot run them headless yet (`s21`: resize in cells); each says why in its header |
 | `tests/parity/cases-win/*.case` | Windows twins using `cmd.exe` (`s05`-`s08` run unchanged on Windows) |
 | `tests/parity-cases.tsv` | every Rust product test, its first cx milestone and its ported case |
 | `tests/vt/traces.tsv`, `traces/*.raw`, `expected/*.txt` | VT trace corpus: raw PTY bytes (32 synthetic escape-family traces, 7 recorded real programs) and the Rust 0.2.26 `capture-pane` dump of each |

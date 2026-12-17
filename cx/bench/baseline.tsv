@@ -11,7 +11,7 @@ lnx-x86_64	rss_idle_detached	9344	KiB	1	one tab, 3 s after start, window detache
 lnx-x86_64	rss_idle_attached	13172	KiB	1	after attach-gui, 3 s settle
 lnx-x86_64	rss_after_flood	25412	KiB	1	after the 100 MB flood, 2 s settle (also VmHWM)
 lnx-x86_64	flood_100mb	6786	ms	3	median of 6977, 6651, 6786
-lnx-x86_64	resize_20_steps	95	ms	1	20 x cli resize-window --cols/--rows back to back
+lnx-x86_64	resize_20_steps	173	ms	1	20 x cli resize-window --width/--height back to back, window attached (Rust takes pixels only; an earlier 95 ms row timed refused --cols calls)
 # Windows x64: Windows Server 2022 (10.0.20348) VM, 4 logical Xeon (Skylake), 2026-12-17, Rust 0.2.26
 # windows-x86_64 zip, shell `cmd.exe /d /q /k`. Memory = minicon.exe process only, 3 s after
 # list-tabs answers. Windows has no detachable window (`attach-gui` refuses), so "attached"
@@ -29,3 +29,5 @@ win-x86_64	resize_20_steps	1838	ms	3	window runs (1838, 1864, 1832); headless me
 lnx-x86_64-cx	rss_idle_detached	716	KiB	1	one tab, 3 s after start
 lnx-x86_64-cx	rss_after_flood	40924	KiB	1	after three 100 MB floods, 2 s settle (also VmHWM)
 lnx-x86_64-cx	flood_100mb	7561	ms	3	median of 7427, 7561, 7670
+lnx-x86_64-cx	resize_20_steps	19	ms	1	20 x cli resize-window --cols/--rows back to back (cells; no window in M1)
+lnx-x86_64-cx	control_reply_under_flood	15	ms	40	max of 40 send-text+capture-pane pairs (per call) to tab 8 while tabs 1-7 each run yes | head -c 300 MB; includes the cli process spawn

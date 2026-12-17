@@ -1,0 +1,20 @@
+# Rust: minicon_control killing_a_process_group_also_kills_what_it_forked (port for M1).
+# Closing a tab stops its program and what that program forked into the background
+# (gone or a zombie waiting for its parent to be reaped).
+# cx-only: Rust MiniCon 0.2.26 fails this. After close-tab the background `sleep` is still
+# running (state S), so the Rust test's claim does not hold through the public CLI.
+start --cols 200 --rows 24 -e /bin/sh
+cli send-text "sh -c 'sleep 300 & echo $! > {dir}/forked.pid; wait'\r"
+cli attach-gui
+rc 0
+cli new-tab
+rc 0
+cli send-text --target @2 "sleep 1; test -s {dir}/forked.pid && echo PIDFILE_$((2+3))\r"
+cli capture-pane --target @2
+poll 8000 PIDFILE_5
+cli close-tab --target @1
+rc 0
+cli send-text --target @2 "sleep 1; case \"$(ps -o stat= -p $(cat {dir}/forked.pid))\" in ''|Z*) echo FORKED_GONE_$((3+4));; *) echo FORKED_ALIVE_$((5+6));; esac\r"
+cli capture-pane --target @2
+poll 8000 FORKED_GONE_7
+lacks FORKED_ALIVE_11

@@ -1,0 +1,16 @@
+# Rust: minicon_control window_resize_reaches_the_hosted_child (M3 there: it sizes the window in
+# pixels). cx-only until M3: the headless build sizes every tab in cells with --cols/--rows,
+# and the child sees the new size (TIOCSWINSZ + SIGWINCH).
+start --cols 80 --rows 24 -e /bin/sh
+cli resize-window --cols 100 --rows 30
+rc 0
+has "cols": 100
+cli send-text "stty size | sed 's/ /x/; s/^/SIZE_/'\r"
+cli capture-pane
+poll 5000 SIZE_30x100
+cli list-tabs
+has "cols": 100
+has "rows": 30
+cli resize-window --width 800 --height 600
+rc 2
+has needs a window

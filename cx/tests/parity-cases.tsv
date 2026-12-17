@@ -4,7 +4,7 @@
 minicon_control	harness_sections_preserve_drafts_and_hide_unselected_controls	harness-app	-	Harness UI surface; host seam only in M6
 minicon_control	harness_orientation_links_do_not_start_login_listener_or_key_creation	harness-app	-	Harness UI surface; host seam only in M6
 minicon_control	h0_harness_destination_preserves_console_and_web_drafts_and_observes_only	harness-app	-	Harness UI surface; host seam only in M6
-minicon_control	killing_a_process_group_also_kills_what_it_forked	M1	-	drives the platform helper directly; cx equivalent is a cx-pkgs sys.proc check, plus close-tab case in M1
+minicon_control	killing_a_process_group_also_kills_what_it_forked	M1	cases-cx/s20_close_tab_kills_forked	cx-only: Rust 0.2.26 leaves the forked child running after close-tab
 minicon_control	ordinary_console_child_reaches_its_automatic_control_endpoint	M1	s17_console_child_cli,w09_console_child_cli	
 minicon_control	simultaneous_console_children_bind_to_their_own_minicon_instances	M1	-	needs two hosts at once; driver gains a second host slot with M1
 minicon_control	console_child_minicon_command_uses_its_own_control_endpoint	M1	s17_console_child_cli	
@@ -49,7 +49,7 @@ minicon_blackbox	real_tui_less_scrolls_via_character_and_space_keys	M3	-
 minicon_blackbox	real_tui_less_arrow_keys_and_alt_screen_wheel_scroll	M3	-	
 minicon_blackbox	controlled_screenshot_produces_a_valid_nonempty_png	M3	-	
 minicon_blackbox	an_exited_shell_repaints_its_tab_row	M4	-	
-minicon_blackbox	window_resize_reaches_the_hosted_child_as_new_pty_geometry	M3	-	
+minicon_blackbox	window_resize_reaches_the_hosted_child_as_new_pty_geometry	M3	-	pixel resize needs the M3 window; the cell-size half runs now as cases-cx/s21_resize_reaches_child
 minicon_blackbox	window_resize_delivers_a_console_buffer_size_event_to_the_child	M3	-	
 minicon_blackbox	a_settled_resize_fires_the_one_shot_same_size_nudge	M3	-	
 minicon_blackbox	controlled_resize_changes_the_native_render_surface	M3	-	
