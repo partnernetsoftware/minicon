@@ -1,0 +1,136 @@
+/* cx/src/keymap.cx: the composer's key rules as one table (plan T1.5; port of Rust
+ * crates/minicon-core/src/keymap.rs at 0.2.26).
+ *
+ * mc_key_action() is the only reader of the rules for behaviour and mc_key_help_line() the only
+ * reader for prose, so --help cannot promise a key the handler does not implement. Two things
+ * are passed in rather than decided here, so every rule is testable on every target: which
+ * modifier means "clipboard" (macOS: Command or Control) and where the caret sits in the draft
+ * (Up/Down move inside a multi-line draft and recall history at its edges). */
+#pragma cx use text.fmt
+
+/* A key as the composer thinks about it; the host translates its own event into this. */
+enum {
+    MC_KEY_CHAR = 1,   /* a character the key would type (mc_chord.ch); case not normalised */
+    MC_KEY_SPACE, MC_KEY_ENTER, MC_KEY_BACKSPACE, MC_KEY_DELETE, MC_KEY_ESCAPE,
+    MC_KEY_UP, MC_KEY_DOWN, MC_KEY_LEFT, MC_KEY_RIGHT, MC_KEY_HOME, MC_KEY_END,
+    MC_KEY_PAGEUP, MC_KEY_PAGEDOWN
+};
+
+enum { MC_MOD_CONTROL = 1, MC_MOD_SHIFT = 2, MC_MOD_ALT = 4, MC_MOD_META = 8 };
+
+typedef struct {
+    int key;
+    unsigned ch;       /* MC_KEY_CHAR: the code point */
+    int mods;          /* MC_MOD_* bits */
+} mc_chord;
+
+/* Which modifier means "clipboard action" on this host. */
+enum { MC_CLIP_CONTROL_ONLY = 1, MC_CLIP_CONTROL_OR_META };
+
+/* Caret movements (shared with the composer). */
+enum {
+    MC_MOVE_LEFT = 1, MC_MOVE_RIGHT, MC_MOVE_WORD_LEFT, MC_MOVE_WORD_RIGHT, MC_MOVE_LINE_START,
+    MC_MOVE_LINE_END, MC_MOVE_DRAFT_START, MC_MOVE_DRAFT_END, MC_MOVE_UP, MC_MOVE_DOWN
+};
+
+/* What the host should do with a key. MC_ACT_NONE consumes the key and does nothing;
+   MC_ACT_DECLINE hands it to the terminal. MOVE and EXTEND carry an MC_MOVE_* in mc_act.move. */
+enum {
+    MC_ACT_NONE = 0, MC_ACT_DECLINE, MC_ACT_SOFT_NEWLINE, MC_ACT_SEND, MC_ACT_SELECT_ALL, MC_ACT_COPY,
+    MC_ACT_CUT, MC_ACT_PASTE, MC_ACT_BACKSPACE, MC_ACT_DELETE_FORWARD, MC_ACT_DELETE_WORD_BACK,
+    MC_ACT_DELETE_WORD_FORWARD, MC_ACT_MOVE, MC_ACT_EXTEND, MC_ACT_RECALL_PREVIOUS, MC_ACT_RECALL_NEXT,
+    MC_ACT_CANCEL_FOCUS, MC_ACT_INSERT
+};
+
+typedef struct { int act; int move; } mc_act;
+
+static mc_act mc_key_mk(int act, int move) { mc_act a; a.act = act; a.move = move; return a; }
+
+/* Alt/AltGr never counts, so composed characters still type. */
+static int mc_key_clip_matches(int clip, int mods) {
+    if (mods & MC_MOD_ALT) return 0;
+    if (clip == MC_CLIP_CONTROL_OR_META) return (mods & (MC_MOD_CONTROL | MC_MOD_META)) != 0;
+    return (mods & MC_MOD_CONTROL) != 0;
+}
+
+static mc_act mc_key_motion(int mods, int move) {
+    return mc_key_mk((mods & MC_MOD_SHIFT) ? MC_ACT_EXTEND : MC_ACT_MOVE, move);
+}
+
+static unsigned mc_key_lower(unsigned c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+/* The one place a composer key becomes a decision. CARET_FIRST / CARET_LAST: the caret is on
+   the draft's first / last line (both for a single-line draft). */
+mc_act mc_key_action(mc_chord k, int clip, int caret_first, int caret_last) {
+    int m = k.mods, ctrl = m & MC_MOD_CONTROL, shift = m & MC_MOD_SHIFT, alt = m & MC_MOD_ALT;
+    /* Scrollback paging belongs to the terminal in both focus states. */
+    if (shift && (k.key == MC_KEY_PAGEUP || k.key == MC_KEY_PAGEDOWN)) return mc_key_mk(MC_ACT_DECLINE, 0);
+    /* Commit actions outrank everything else, and neither takes Alt or Meta. */
+    if (!alt && !(m & MC_MOD_META)) {
+        if (!ctrl && k.key == MC_KEY_ENTER) return mc_key_mk(shift ? MC_ACT_SEND : MC_ACT_SOFT_NEWLINE, 0);
+        if (ctrl && !shift && k.key == MC_KEY_CHAR && mc_key_lower(k.ch) == 'o') return mc_key_mk(MC_ACT_SEND, 0);
+    }
+    /* The clipboard modifier claims every character key, bound or not. */
+    if (mc_key_clip_matches(clip, m) && k.key == MC_KEY_CHAR) {
+        switch (mc_key_lower(k.ch)) {
+        case 'a': return mc_key_mk(MC_ACT_SELECT_ALL, 0);
+        case 'c': return mc_key_mk(MC_ACT_COPY, 0);
+        case 'x': return mc_key_mk(MC_ACT_CUT, 0);
+        case 'v': return mc_key_mk(MC_ACT_PASTE, 0);
+        default: return mc_key_mk(MC_ACT_NONE, 0);
+        }
+    }
+    switch (k.key) {
+    case MC_KEY_BACKSPACE: return mc_key_mk(ctrl ? MC_ACT_DELETE_WORD_BACK : MC_ACT_BACKSPACE, 0);
+    case MC_KEY_DELETE: return mc_key_mk(ctrl ? MC_ACT_DELETE_WORD_FORWARD : MC_ACT_DELETE_FORWARD, 0);
+    case MC_KEY_ESCAPE: return mc_key_mk(MC_ACT_CANCEL_FOCUS, 0);
+    case MC_KEY_UP:
+        if (alt) return mc_key_mk(MC_ACT_RECALL_PREVIOUS, 0);
+        if (shift) return mc_key_mk(MC_ACT_EXTEND, MC_MOVE_UP);
+        return caret_first ? mc_key_mk(MC_ACT_RECALL_PREVIOUS, 0) : mc_key_mk(MC_ACT_MOVE, MC_MOVE_UP);
+    case MC_KEY_DOWN:
+        if (alt) return mc_key_mk(MC_ACT_RECALL_NEXT, 0);
+        if (shift) return mc_key_mk(MC_ACT_EXTEND, MC_MOVE_DOWN);
+        return caret_last ? mc_key_mk(MC_ACT_RECALL_NEXT, 0) : mc_key_mk(MC_ACT_MOVE, MC_MOVE_DOWN);
+    /* Control widens each horizontal motion; Shift still decides move or select. */
+    case MC_KEY_LEFT: return mc_key_motion(m, ctrl ? MC_MOVE_WORD_LEFT : MC_MOVE_LEFT);
+    case MC_KEY_RIGHT: return mc_key_motion(m, ctrl ? MC_MOVE_WORD_RIGHT : MC_MOVE_RIGHT);
+    case MC_KEY_HOME: return mc_key_motion(m, ctrl ? MC_MOVE_DRAFT_START : MC_MOVE_LINE_START);
+    case MC_KEY_END: return mc_key_motion(m, ctrl ? MC_MOVE_DRAFT_END : MC_MOVE_LINE_END);
+    case MC_KEY_SPACE:
+    case MC_KEY_CHAR:
+        return (!ctrl && !alt) ? mc_key_mk(MC_ACT_INSERT, 0) : mc_key_mk(MC_ACT_NONE, 0);
+    default:
+        return mc_key_mk(MC_ACT_NONE, 0);
+    }
+}
+
+/* The composer keys worth telling a human about. */
+typedef struct { const char *chord; const char *description; } mc_key_binding;
+
+static const mc_key_binding mc_key_help[] = {
+    {"Enter", "Insert a soft newline in the input area"},
+    {"Shift+Enter", "Send the complete input-area draft"},
+    {"Ctrl+O", "Send the complete input-area draft"},
+    {"Up / Down", "Move between lines, or recall what you sent before"},
+    {"Alt+Up / Down", "Recall what you sent before, from any line"},
+    {"Ctrl+Left / Right", "Move the input caret by whole words"},
+    {"Ctrl+Home / End", "Move the input caret to the start or end of the draft"},
+    {"Ctrl+Backspace / Delete", "Delete the word before or after the input caret"},
+};
+
+int mc_key_help_count(void) { return (int)(sizeof mc_key_help / sizeof mc_key_help[0]); }
+
+const mc_key_binding *mc_key_help_row(int i) { return i >= 0 && i < mc_key_help_count() ? &mc_key_help[i] : 0; }
+
+/* Help row I as `--help` prints it: the column is one past the widest chord, at least 18. */
+int mc_key_help_line(int i, char *out, int cap) {
+    int j, width = 0;
+    for (j = 0; j < mc_key_help_count(); j++) {
+        int n = (int)strlen(mc_key_help[j].chord);
+        if (n > width) width = n;
+    }
+    width = width + 1 < 18 ? 18 : width + 1;
+    if (i < 0 || i >= mc_key_help_count()) return -1;
+    return snprintf(out, (size_t)cap, "  %-*s %s", width, mc_key_help[i].chord, mc_key_help[i].description);
+}

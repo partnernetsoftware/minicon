@@ -1,0 +1,150 @@
+/* cx/tests/check-keymap.cx: the 16 unit tests of Rust minicon-core keymap.rs (0.2.26), 1:1.
+ * Run: cx.com cx/tests/check-keymap.cx   -> "CHECK_KEYMAP pass=16 total=16", exit 0. */
+#pragma cx use mc.keymap
+
+static int ck_fail, ck_cases;
+
+#define PC MC_CLIP_CONTROL_ONLY
+#define MAC MC_CLIP_CONTROL_OR_META
+
+static mc_chord ck_chord(int key, unsigned ch, int mods) { mc_chord c; c.key = key; c.ch = ch; c.mods = mods; return c; }
+static mc_chord ck_plain(int key) { return ck_chord(key, 0, 0); }
+
+/* Draft shapes: single line (first and last), middle of a multi-line draft. */
+#define SINGLE 1, 1
+#define MIDDLE 0, 0
+
+static int ck_eq(mc_act a, int act, int move) { return a.act == act && (move == 0 || a.move == move); }
+
+static int ck_case_ok;
+static void ck_expect(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); ck_case_ok = 0; }
+}
+static void ck_begin(void) { ck_case_ok = 1; ck_cases++; }
+static void ck_end(void) { if (!ck_case_ok) ck_fail++; }
+
+int main(void) {
+    int i;
+    /* up_moves_the_caret_inside_a_multi_line_draft */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_UP), PC, MIDDLE), MC_ACT_MOVE, MC_MOVE_UP), "up middle");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_DOWN), PC, MIDDLE), MC_ACT_MOVE, MC_MOVE_DOWN), "down middle");
+    ck_end();
+    /* a_single_line_draft_still_recalls_on_up */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_UP), PC, SINGLE), MC_ACT_RECALL_PREVIOUS, 0), "up single");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_DOWN), PC, SINGLE), MC_ACT_RECALL_NEXT, 0), "down single");
+    ck_end();
+    /* the_edges_of_a_multi_line_draft_reach_history */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_UP), PC, 1, 0), MC_ACT_RECALL_PREVIOUS, 0), "up first");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_DOWN), PC, 1, 0), MC_ACT_MOVE, MC_MOVE_DOWN), "down first");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_UP), PC, 0, 1), MC_ACT_MOVE, MC_MOVE_UP), "up last");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_DOWN), PC, 0, 1), MC_ACT_RECALL_NEXT, 0), "down last");
+    ck_end();
+    /* alt_recalls_from_anywhere_in_the_draft */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_UP, 0, MC_MOD_ALT), PC, MIDDLE), MC_ACT_RECALL_PREVIOUS, 0), "alt up");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_DOWN, 0, MC_MOD_ALT), PC, MIDDLE), MC_ACT_RECALL_NEXT, 0), "alt down");
+    ck_end();
+    /* shift_selects_by_line_regardless_of_where_the_caret_is */
+    ck_begin();
+    for (i = 0; i < 2; i++) {
+        ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_UP, 0, MC_MOD_SHIFT), PC, i, i), MC_ACT_EXTEND, MC_MOVE_UP), "shift up");
+        ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_DOWN, 0, MC_MOD_SHIFT), PC, i, i), MC_ACT_EXTEND, MC_MOVE_DOWN), "shift down");
+    }
+    ck_end();
+    /* horizontal_movement_does_not_depend_on_the_draft_shape */
+    ck_begin();
+    for (i = 0; i < 2; i++) {
+        ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_LEFT), PC, i, i), MC_ACT_MOVE, MC_MOVE_LEFT), "left");
+        ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_END, 0, MC_MOD_SHIFT), PC, i, i), MC_ACT_EXTEND, MC_MOVE_LINE_END), "shift end");
+    }
+    ck_end();
+    /* enter_is_a_newline_and_shift_enter_or_ctrl_o_sends */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_ENTER), PC, SINGLE), MC_ACT_SOFT_NEWLINE, 0), "enter");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_ENTER, 0, MC_MOD_SHIFT), PC, SINGLE), MC_ACT_SEND, 0), "shift enter single");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_ENTER, 0, MC_MOD_SHIFT), PC, MIDDLE), MC_ACT_SEND, 0), "shift enter middle");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_CHAR, 'o', MC_MOD_CONTROL), PC, SINGLE), MC_ACT_SEND, 0), "ctrl o");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_CHAR, 'O', MC_MOD_CONTROL), PC, SINGLE), MC_ACT_SEND, 0), "ctrl O");
+    ck_end();
+    /* command_is_a_clipboard_modifier_only_where_the_host_says_so */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_CHAR, 'c', MC_MOD_META), MAC, SINGLE), MC_ACT_COPY, 0), "cmd c mac");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_CHAR, 'c', MC_MOD_META), PC, SINGLE), MC_ACT_INSERT, 0), "meta c pc");
+    ck_end();
+    /* an_unbound_clipboard_chord_types_nothing */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_CHAR, 'z', MC_MOD_CONTROL), PC, SINGLE), MC_ACT_NONE, 0), "ctrl z");
+    ck_end();
+    /* scrollback_paging_goes_to_the_terminal */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_PAGEUP, 0, MC_MOD_SHIFT), PC, SINGLE), MC_ACT_DECLINE, 0), "shift pgup");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_PAGEDOWN, 0, MC_MOD_SHIFT), PC, SINGLE), MC_ACT_DECLINE, 0), "shift pgdn");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_PAGEUP), PC, SINGLE), MC_ACT_NONE, 0), "pgup");
+    ck_end();
+    /* ordinary_characters_and_space_type_themselves */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_CHAR, 'a', 0), PC, SINGLE), MC_ACT_INSERT, 0), "a");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_SPACE), PC, SINGLE), MC_ACT_INSERT, 0), "space");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_SPACE, 0, MC_MOD_CONTROL), PC, SINGLE), MC_ACT_NONE, 0), "ctrl space");
+    ck_end();
+    /* control_widens_horizontal_motion_to_whole_words */
+    ck_begin();
+    for (i = 0; i < 2; i++) {
+        ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_LEFT, 0, MC_MOD_CONTROL), PC, i, i), MC_ACT_MOVE, MC_MOVE_WORD_LEFT), "ctrl left");
+        ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_RIGHT, 0, MC_MOD_CONTROL), PC, i, i), MC_ACT_MOVE, MC_MOVE_WORD_RIGHT), "ctrl right");
+    }
+    ck_end();
+    /* control_widens_home_and_end_to_the_whole_draft */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_HOME, 0, MC_MOD_CONTROL), PC, MIDDLE), MC_ACT_MOVE, MC_MOVE_DRAFT_START), "ctrl home");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_END, 0, MC_MOD_CONTROL), PC, MIDDLE), MC_ACT_MOVE, MC_MOVE_DRAFT_END), "ctrl end");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_HOME), PC, MIDDLE), MC_ACT_MOVE, MC_MOVE_LINE_START), "home");
+    ck_end();
+    /* control_and_shift_compose_rather_than_override */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_RIGHT, 0, MC_MOD_CONTROL | MC_MOD_SHIFT), PC, MIDDLE), MC_ACT_EXTEND, MC_MOVE_WORD_RIGHT), "ctrl shift right");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_HOME, 0, MC_MOD_CONTROL | MC_MOD_SHIFT), PC, MIDDLE), MC_ACT_EXTEND, MC_MOVE_DRAFT_START), "ctrl shift home");
+    ck_end();
+    /* control_turns_a_character_delete_into_a_word_delete */
+    ck_begin();
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_BACKSPACE, 0, MC_MOD_CONTROL), PC, SINGLE), MC_ACT_DELETE_WORD_BACK, 0), "ctrl bs");
+    ck_expect(ck_eq(mc_key_action(ck_chord(MC_KEY_DELETE, 0, MC_MOD_CONTROL), PC, SINGLE), MC_ACT_DELETE_WORD_FORWARD, 0), "ctrl del");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_BACKSPACE), PC, SINGLE), MC_ACT_BACKSPACE, 0), "bs");
+    ck_expect(ck_eq(mc_key_action(ck_plain(MC_KEY_DELETE), PC, SINGLE), MC_ACT_DELETE_FORWARD, 0), "del");
+    ck_end();
+    /* every_documented_chord_is_one_the_table_answers */
+    ck_begin();
+    {
+        static const struct { int key; unsigned ch; int mods; int first, last; } doc[] = {
+            {MC_KEY_ENTER, 0, 0, 1, 1}, {MC_KEY_ENTER, 0, MC_MOD_SHIFT, 1, 1}, {MC_KEY_CHAR, 'o', MC_MOD_CONTROL, 1, 1},
+            {MC_KEY_UP, 0, 0, 0, 0}, {MC_KEY_UP, 0, MC_MOD_ALT, 0, 0}, {MC_KEY_LEFT, 0, MC_MOD_CONTROL, 0, 0},
+            {MC_KEY_RIGHT, 0, MC_MOD_CONTROL, 0, 0}, {MC_KEY_HOME, 0, MC_MOD_CONTROL, 0, 0},
+            {MC_KEY_END, 0, MC_MOD_CONTROL, 0, 0}, {MC_KEY_BACKSPACE, 0, MC_MOD_CONTROL, 0, 0},
+            {MC_KEY_DELETE, 0, MC_MOD_CONTROL, 0, 0},
+        };
+        char line[256];
+        int col = -1;
+        for (i = 0; i < mc_key_help_count(); i++) {
+            const mc_key_binding *b = mc_key_help_row(i);
+            const char *at;
+            ck_expect(b && b->chord[0] && b->description[0], "help row says chord and description");
+            ck_expect(mc_key_help_line(i, line, (int)sizeof line) > 0, "help line renders");
+            at = strstr(line, b->description);
+            ck_expect(at != 0, "help line contains its description");
+            if (at) {
+                if (col < 0) col = (int)(at - line);
+                ck_expect((int)(at - line) == col, "descriptions share a column");
+            }
+        }
+        for (i = 0; i < (int)(sizeof doc / sizeof doc[0]); i++)
+            ck_expect(mc_key_action(ck_chord(doc[i].key, doc[i].ch, doc[i].mods), PC, doc[i].first, doc[i].last).act != MC_ACT_NONE,
+                      "documented chord is answered");
+        ck_expect(mc_key_help_line(mc_key_help_count(), line, (int)sizeof line) < 0, "help count");
+    }
+    ck_end();
+    printf("CHECK_KEYMAP pass=%d total=%d\n", ck_cases - ck_fail, ck_cases);
+    return ck_fail != 0;
+}

@@ -1,0 +1,641 @@
+/* cx/src/composer.cx: the composer's pure editing rules (plan T1.5; port of Rust
+ * crates/minicon-core/src/composer.rs at 0.2.26).
+ *
+ * Clipboard I/O stays in the host; this module owns only deterministic text and selection
+ * changes. The text is UTF-8 and the caret a byte offset into it, kept on a character boundary
+ * and never past the end: every edit clamps first, because the text can be replaced (for
+ * example from the accessibility bus) while the caret still refers to the old contents. */
+#pragma cx use mc.buf
+#pragma cx use mc.keymap
+#pragma cx use textx.width
+
+enum { MC_PASTE_LIMIT_BYTES = 64 * 1024, MC_COMPOSER_LIMIT_BYTES = 64 * 1024, MC_MAX_HISTORY = 64 };
+
+typedef struct {
+    char *text;           /* the line as sent, without the trailing Enter */
+    char *destination;    /* the host's label for where it went; "" none */
+} mc_hist_entry;
+
+typedef struct {
+    mc_buf text;
+    mc_buf preedit;
+    int focused;
+    int select_all;
+    int has_error;
+    mc_buf submit_error;
+    long caret;           /* byte offset into text */
+    long anchor;          /* fixed end of a Shift+Arrow selection; -1 none */
+    mc_hist_entry history[MC_MAX_HISTORY];   /* oldest first */
+    int nhistory;
+    int recall;           /* index into history while recalling; -1 editing */
+    mc_buf draft;         /* the text being edited when recall started */
+} mc_composer;
+
+typedef struct { long text, preedit; int truncated; } mc_visible_window;
+typedef struct { long first_line, line_count, caret_row; } mc_visible_lines;
+
+enum { MC_NEWLINE_LF = 1, MC_NEWLINE_CRLF };
+
+/* The newline form the host's native review control paints rows with: CRLF on Windows. */
+static int mc_host_newline(void) {
+#ifdef _WIN32
+    return MC_NEWLINE_CRLF;
+#else
+    return MC_NEWLINE_LF;
+#endif
+}
+
+/* ---- UTF-8 helpers ---- */
+
+static const char *mc_cs(const mc_buf *b) { return b->p ? b->p : ""; }
+
+static int mc_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
+
+static int mc_is_boundary(const char *s, long n, long i) { return i <= 0 || i >= n || !mc_cont((unsigned char)s[i]); }
+
+/* The code point starting at S[I] (I < N) and its length. */
+static unsigned mc_cp_at(const char *s, long n, long i, int *len) {
+    unsigned char c = (unsigned char)s[i];
+    unsigned cp;
+    int l, k;
+    if (c < 0x80) { *len = 1; return c; }
+    l = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (l == 1 || i + l > n) { *len = 1; return 0xFFFD; }
+    cp = c & (0x7F >> l);
+    for (k = 1; k < l; k++) cp = cp << 6 | ((unsigned char)s[i + k] & 63);
+    *len = l;
+    return cp;
+}
+
+/* The start of the character that ends at I. */
+static long mc_prev_start(const char *s, long i) {
+    long j = i - 1;
+    while (j > 0 && mc_cont((unsigned char)s[j])) j--;
+    return j;
+}
+
+static int mc_is_space(unsigned cp) {
+    return (cp >= 9 && cp <= 13) || cp == ' ' || cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+           cp == 0x205F || cp == 0x3000;
+}
+
+static int mc_is_control(unsigned cp) { return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F); }
+
+static long mc_clamp(const char *s, long n, long caret) {
+    if (caret < 0) caret = 0;
+    if (caret > n) caret = n;
+    while (caret > 0 && caret < n && mc_cont((unsigned char)s[caret])) caret--;
+    return caret;
+}
+
+/* Replace TEXT[start, end) with INS (INSN bytes). */
+static void mc_splice(mc_buf *b, long start, long end, const char *ins, long insn) {
+    long tail = b->n - end;
+    if (insn > end - start) {
+        long grow = insn - (end - start);
+        mc_buf_put(b, ins, grow);   /* make room (contents fixed below) */
+        if (b->oom) return;
+        memmove(b->p + end + grow, b->p + end, (size_t)tail);
+    } else if (insn < end - start) {
+        memmove(b->p + start + insn, b->p + end, (size_t)tail);
+        b->n -= (end - start) - insn;
+        b->p[b->n] = 0;
+    }
+    if (insn) memcpy(b->p + start, ins, (size_t)insn);
+}
+
+static void mc_set(mc_buf *b, const char *s, long n) { mc_buf_reset(b); mc_buf_put(b, s, n); }
+
+static char *mc_dup(const char *s, long n) {
+    char *d = (char *)malloc((size_t)n + 1);
+    if (!d) return 0;
+    memcpy(d, s, (size_t)n);
+    d[n] = 0;
+    return d;
+}
+
+/* ---- widths and lines ---- */
+
+/* Cells one character occupies: double width owns two, a soft break none, everything else one. */
+int mc_character_cells(unsigned cp) {
+    if (cp == '\n') return 0;
+    return tw_cp_width((long)cp) > 1 ? 2 : 1;
+}
+
+long mc_cells(const char *s, long n) {
+    long i = 0, total = 0;
+    int l;
+    while (i < n) { total += mc_character_cells(mc_cp_at(s, n, i, &l)); i += l; }
+    return total;
+}
+
+long mc_line_count(const char *s, long n) {
+    long i, c = 1;
+    for (i = 0; i < n; i++) if (s[i] == '\n') c++;
+    return c;
+}
+
+long mc_line_index_at(const char *s, long n, long caret) {
+    long i, c = 0;
+    caret = mc_clamp(s, n, caret);
+    for (i = 0; i < caret; i++) if (s[i] == '\n') c++;
+    return c;
+}
+
+void mc_line_range(const char *s, long n, long line, long *start, long *end) {
+    long i, st = 0, cur = 0;
+    for (i = 0; i < n; i++) {
+        if (s[i] != '\n') continue;
+        if (cur == line) { *start = st; *end = i; return; }
+        cur++;
+        st = i + 1;
+    }
+    if (cur == line) { *start = st; *end = n; } else { *start = n; *end = n; }
+}
+
+mc_visible_lines mc_visible_line_window(const char *s, long n, long caret, long rows) {
+    mc_visible_lines w;
+    long total = mc_line_count(s, n), caret_line = mc_line_index_at(s, n, caret), left;
+    if (rows < 1) rows = 1;
+    w.first_line = caret_line > rows - 1 ? caret_line - (rows - 1) : 0;
+    left = total > w.first_line ? total - w.first_line : 0;
+    w.line_count = rows < left ? rows : left;
+    w.caret_row = caret_line - w.first_line;
+    return w;
+}
+
+/* From the end of S[0, N), the offset of the first character that still fits in *BUDGET. */
+static long mc_tail_offset(const char *s, long n, long *budget) {
+    long off = n;
+    while (off > 0) {
+        long p = mc_prev_start(s, off);
+        int l;
+        long c = mc_character_cells(mc_cp_at(s, n, p, &l));
+        if (c > *budget) break;
+        *budget -= c;
+        off = p;
+    }
+    return off;
+}
+
+static long mc_cells_fitting_forward(const char *s, long n, long *budget) {
+    long i = 0, used = 0;
+    while (i < n) {
+        int l;
+        long c = mc_character_cells(mc_cp_at(s, n, i, &l));
+        if (c > *budget) break;
+        *budget -= c;
+        used += c;
+        i += l;
+    }
+    return used;
+}
+
+static mc_visible_window mc_measure(const char *t, long tn, const char *p, long pn, long caret, long reserved,
+                                    long cells, long extra) {
+    mc_visible_window w;
+    long budget = cells - reserved, trailing, leading, poff;
+    if (budget < 0) budget = 0;
+    budget -= extra;
+    if (budget < 0) budget = 0;
+    trailing = budget;
+    poff = mc_tail_offset(p, pn, &trailing);
+    if (poff == 0) mc_cells_fitting_forward(t + caret, tn - caret, &trailing);
+    leading = trailing;
+    w.text = poff > 0 ? tn : mc_tail_offset(t, caret, &leading);
+    w.preedit = poff;
+    w.truncated = w.text > 0 || poff > 0;
+    return w;
+}
+
+/* Where the painted window into one composer row begins. CELLS is the box width; RESERVED what
+   the caret and other fixed decoration claim. The window follows the caret; a truncated window
+   is measured again with one cell paid for the marker that says so. */
+mc_visible_window mc_visible_window_of(const char *t, long tn, const char *p, long pn, long caret, long reserved,
+                                       long cells) {
+    mc_visible_window w;
+    caret = mc_clamp(t, tn, caret);
+    w = mc_measure(t, tn, p, pn, caret, reserved, cells, 0);
+    return w.truncated ? mc_measure(t, tn, p, pn, caret, reserved, cells, 1) : w;
+}
+
+/* ---- motion ---- */
+
+static long mc_word_left(const char *s, long n, long caret) {
+    long off = caret;
+    int l;
+    while (off > 0) { long p = mc_prev_start(s, off); if (!mc_is_space(mc_cp_at(s, n, p, &l))) break; off = p; }
+    while (off > 0) { long p = mc_prev_start(s, off); if (mc_is_space(mc_cp_at(s, n, p, &l))) break; off = p; }
+    return off;
+}
+
+static long mc_word_right(const char *s, long n, long caret) {
+    long off = caret;
+    int l;
+    while (off < n) { unsigned c = mc_cp_at(s, n, off, &l); if (mc_is_space(c)) break; off += l; }
+    while (off < n) { unsigned c = mc_cp_at(s, n, off, &l); if (!mc_is_space(c)) break; off += l; }
+    return off;
+}
+
+static long mc_line_start(const char *s, long caret) {
+    long i;
+    for (i = caret; i > 0; i--) if (s[i - 1] == '\n') return i;
+    return 0;
+}
+
+static long mc_line_end(const char *s, long n, long caret) {
+    long i;
+    for (i = caret; i < n; i++) if (s[i] == '\n') return i;
+    return n;
+}
+
+static long mc_caret_at_column(const char *s, long n, long start, long end, long col) {
+    long i = start, used = 0;
+    while (i < end) {
+        int l;
+        unsigned c;
+        if (used >= col) return i;
+        c = mc_cp_at(s, n, i, &l);
+        used += mc_character_cells(c);
+        i += l;
+    }
+    return end;
+}
+
+static long mc_vertical(const char *s, long n, long caret, int up) {
+    long start = mc_line_start(s, caret), col = mc_cells(s + start, caret - start);
+    if (up) {
+        long prev_end, prev_start;
+        if (start == 0) return caret;
+        prev_end = start - 1;
+        prev_start = mc_line_start(s, prev_end);
+        return mc_caret_at_column(s, n, prev_start, prev_end, col);
+    } else {
+        long end = mc_line_end(s, n, caret), next_start;
+        if (end == n) return caret;
+        next_start = end + 1;
+        return mc_caret_at_column(s, n, next_start, mc_line_end(s, n, next_start), col);
+    }
+}
+
+static long mc_apply_move(const char *s, long n, long caret, int move) {
+    int l;
+    caret = mc_clamp(s, n, caret);
+    switch (move) {
+    case MC_MOVE_LEFT: return caret > 0 ? mc_prev_start(s, caret) : 0;
+    case MC_MOVE_RIGHT: if (caret < n) { mc_cp_at(s, n, caret, &l); return caret + l; } return n;
+    case MC_MOVE_WORD_LEFT: return mc_word_left(s, n, caret);
+    case MC_MOVE_WORD_RIGHT: return mc_word_right(s, n, caret);
+    case MC_MOVE_LINE_START: return mc_line_start(s, caret);
+    case MC_MOVE_LINE_END: return mc_line_end(s, n, caret);
+    case MC_MOVE_DRAFT_START: return 0;
+    case MC_MOVE_DRAFT_END: return n;
+    case MC_MOVE_UP: return mc_vertical(s, n, caret, 1);
+    case MC_MOVE_DOWN: return mc_vertical(s, n, caret, 0);
+    default: return caret;
+    }
+}
+
+/* Places the caret at painted cell CELL counted from FROM; the right half of a character lands
+   after it, a click past the end lands at the end. */
+long mc_caret_at_cell(const char *s, long n, long from, long cell) {
+    long i, used = 0;
+    from = mc_clamp(s, n, from);
+    i = from;
+    while (i < n) {
+        int l;
+        long w = mc_character_cells(mc_cp_at(s, n, i, &l));
+        if (used + w > cell) return i + (cell >= used + (w + 1) / 2 ? l : 0);
+        used += w;
+        i += l;
+    }
+    return n;
+}
+
+/* The token at OFFSET for double-click: the run of non-whitespace around it, or the whitespace
+   run when it sits on a space; the token to the left wins at a boundary. */
+void mc_word_bounds(const char *s, long n, long offset, long *start, long *end) {
+    int l, target, have_before, have_after;
+    unsigned before = 0, after = 0;
+    long st, en;
+    *start = *end = 0;
+    if (n == 0) return;
+    if (offset > n) offset = n;
+    have_before = offset > 0;
+    if (have_before) before = mc_cp_at(s, n, mc_prev_start(s, offset), &l);
+    have_after = offset < n;
+    if (have_after) after = mc_cp_at(s, n, offset, &l);
+    if (have_before && !mc_is_space(before)) target = 1;
+    else if (have_after) target = !mc_is_space(after);
+    else if (have_before) target = !mc_is_space(before);
+    else return;
+    st = offset;
+    while (st > 0) { long p = mc_prev_start(s, st); if ((!mc_is_space(mc_cp_at(s, n, p, &l))) != target) break; st = p; }
+    en = offset;
+    while (en < n) { unsigned c = mc_cp_at(s, n, en, &l); if ((!mc_is_space(c)) != target) break; en += l; }
+    *start = st; *end = en;
+}
+
+/* ---- state ---- */
+
+void mc_composer_init(mc_composer *c) { memset(c, 0, sizeof *c); c->anchor = -1; c->recall = -1; }
+
+void mc_composer_free(mc_composer *c) {
+    int i;
+    mc_buf_free(&c->text); mc_buf_free(&c->preedit); mc_buf_free(&c->submit_error); mc_buf_free(&c->draft);
+    for (i = 0; i < c->nhistory; i++) { free(c->history[i].text); free(c->history[i].destination); }
+    mc_composer_init(c);
+}
+
+static long mc_comp_caret(mc_composer *c) { c->caret = mc_clamp(mc_cs(&c->text), c->text.n, c->caret); return c->caret; }
+
+void mc_composer_cancel_focus(mc_composer *c) {
+    c->focused = 0;
+    mc_buf_reset(&c->preedit);
+    c->select_all = 0;
+    c->anchor = -1;
+    c->has_error = 0;
+    mc_buf_reset(&c->submit_error);
+}
+
+/* Record a sent line (trailing CR/LF trimmed). An adjacent repeat stays one entry whose label
+   follows the latest send; the oldest goes first at the bound. */
+void mc_composer_remember(mc_composer *c, const char *entry, const char *destination) {
+    long n = (long)strlen(entry);
+    mc_hist_entry *last;
+    while (n > 0 && (entry[n - 1] == '\r' || entry[n - 1] == '\n')) n--;
+    if (n == 0) return;
+    last = c->nhistory ? &c->history[c->nhistory - 1] : 0;
+    if (last && (long)strlen(last->text) == n && !memcmp(last->text, entry, (size_t)n)) {
+        char *d = mc_dup(destination, (long)strlen(destination));
+        if (d) { free(last->destination); last->destination = d; }
+        return;
+    }
+    if (c->nhistory == MC_MAX_HISTORY) {
+        free(c->history[0].text); free(c->history[0].destination);
+        memmove(&c->history[0], &c->history[1], sizeof(mc_hist_entry) * (MC_MAX_HISTORY - 1));
+        c->nhistory--;
+    }
+    c->history[c->nhistory].text = mc_dup(entry, n);
+    c->history[c->nhistory].destination = mc_dup(destination, (long)strlen(destination));
+    if (c->history[c->nhistory].text && c->history[c->nhistory].destination) c->nhistory++;
+}
+
+/* A recalled line arrives ready to run or amend: caret at the end, nothing selected. */
+static void mc_set_recalled(mc_composer *c, const char *s, long n) {
+    mc_set(&c->text, s, n);
+    c->caret = c->text.n;
+    c->select_all = 0;
+    c->anchor = -1;
+    mc_buf_reset(&c->preedit);
+}
+
+static void mc_apply_recall(mc_composer *c, int index) {
+    c->recall = index;
+    if (index >= 0 && index < c->nhistory) mc_set_recalled(c, c->history[index].text, (long)strlen(c->history[index].text));
+    else mc_set_recalled(c, "", 0);
+}
+
+static void mc_take_draft(mc_composer *c) {
+    mc_set(&c->draft, mc_cs(&c->text), c->text.n);
+    mc_buf_reset(&c->text);
+}
+
+int mc_composer_recall_previous(mc_composer *c) {
+    int index;
+    if (!c->nhistory) return 0;
+    if (c->recall < 0) { mc_take_draft(c); index = c->nhistory - 1; }
+    else if (c->recall == 0) return 0;
+    else index = c->recall - 1;
+    mc_apply_recall(c, index);
+    return 1;
+}
+
+int mc_composer_recall_next(mc_composer *c) {
+    if (c->recall < 0) return 0;
+    if (c->recall + 1 < c->nhistory) mc_apply_recall(c, c->recall + 1);
+    else {
+        mc_buf d = c->draft;
+        memset(&c->draft, 0, sizeof c->draft);
+        mc_set_recalled(c, d.p ? d.p : "", d.n);
+        mc_buf_free(&d);
+        c->recall = -1;
+    }
+    return 1;
+}
+
+int mc_composer_recall_entry(mc_composer *c, int index) {
+    if (index < 0 || index >= c->nhistory) return 0;
+    if (c->recall < 0) mc_take_draft(c);
+    mc_apply_recall(c, index);
+    return 1;
+}
+
+/* One terminal submission into OUT (soft newlines become CR, one CR appended). 1 when there was
+   text, 0 when empty; either way all transient edit state is reset. */
+int mc_composer_take_submission(mc_composer *c, mc_buf *out) {
+    int any = c->text.n > 0;
+    long i;
+    mc_buf_reset(out);
+    if (any) {
+        for (i = 0; i < c->text.n; i++) mc_buf_ch(out, c->text.p[i] == '\n' ? '\r' : c->text.p[i]);
+        mc_buf_ch(out, '\r');
+    }
+    mc_buf_reset(&c->text);
+    mc_buf_reset(&c->preedit);
+    c->select_all = 0;
+    c->anchor = -1;
+    c->has_error = 0;
+    mc_buf_reset(&c->submit_error);
+    c->caret = 0;
+    c->recall = -1;
+    mc_buf_reset(&c->draft);
+    return any;
+}
+
+void mc_composer_restore_failed(mc_composer *c, const char *sub, long n, const char *error) {
+    long i;
+    if (n > 0 && sub[n - 1] == '\r') n--;
+    mc_buf_reset(&c->text);
+    for (i = 0; i < n; i++) mc_buf_ch(&c->text, sub[i] == '\r' ? '\n' : sub[i]);
+    mc_buf_reset(&c->preedit);
+    c->select_all = 0;
+    c->anchor = -1;
+    c->focused = 1;
+    c->has_error = 1;
+    mc_set(&c->submit_error, error, (long)strlen(error));
+}
+
+void mc_composer_select_all(mc_composer *c) {
+    c->select_all = c->text.n > 0;
+    c->anchor = -1;
+    c->caret = c->text.n;
+}
+
+/* The active selection as [start, end); 0 when none. */
+int mc_composer_selection(const mc_composer *c, long *start, long *end) {
+    const char *s = mc_cs(&c->text);
+    long a, k;
+    if (c->select_all && c->text.n) { *start = 0; *end = c->text.n; return 1; }
+    if (c->anchor < 0) return 0;
+    a = mc_clamp(s, c->text.n, c->anchor);
+    k = mc_clamp(s, c->text.n, c->caret);
+    if (a == k) return 0;
+    *start = a < k ? a : k; *end = a < k ? k : a;
+    return 1;
+}
+
+void mc_composer_extend(mc_composer *c, int move) {
+    long caret = mc_comp_caret(c);
+    if (c->anchor < 0) c->anchor = c->select_all ? 0 : caret;
+    c->select_all = 0;
+    c->caret = mc_apply_move(mc_cs(&c->text), c->text.n, caret, move);
+}
+
+void mc_composer_move(mc_composer *c, int move) {
+    long caret;
+    c->select_all = 0;
+    c->anchor = -1;
+    caret = mc_comp_caret(c);
+    c->caret = mc_apply_move(mc_cs(&c->text), c->text.n, caret, move);
+}
+
+/* Remove the selection if there is one; 1 when it did (the edit is then complete). */
+static int mc_prepare_edit(mc_composer *c) {
+    long s, e;
+    if (!mc_composer_selection(c, &s, &e)) return 0;
+    mc_splice(&c->text, s, e, "", 0);
+    c->caret = s;
+    c->select_all = 0;
+    c->anchor = -1;
+    return 1;
+}
+
+void mc_composer_insert(mc_composer *c, const char *s, long n) {
+    long room, end, caret;
+    mc_prepare_edit(c);
+    room = MC_COMPOSER_LIMIT_BYTES - c->text.n;
+    if (room < 0) room = 0;
+    end = room < n ? room : n;
+    while (end > 0 && end < n && mc_cont((unsigned char)s[end])) end--;
+    caret = mc_comp_caret(c);
+    mc_splice(&c->text, caret, caret, s, end);
+    c->caret = caret + end;
+}
+
+void mc_composer_backspace(mc_composer *c) {
+    long caret, prev;
+    if (mc_prepare_edit(c)) return;
+    caret = mc_comp_caret(c);
+    if (caret == 0) return;
+    prev = mc_prev_start(mc_cs(&c->text), caret);
+    mc_splice(&c->text, prev, caret, "", 0);
+    c->caret = prev;
+}
+
+void mc_composer_delete_forward(mc_composer *c) {
+    long caret;
+    int l;
+    if (mc_prepare_edit(c)) return;
+    caret = mc_comp_caret(c);
+    if (caret >= c->text.n) return;
+    mc_cp_at(c->text.p, c->text.n, caret, &l);
+    mc_splice(&c->text, caret, caret + l, "", 0);
+    c->caret = caret;
+}
+
+void mc_composer_delete_word_back(mc_composer *c) {
+    long caret, start;
+    if (mc_prepare_edit(c)) return;
+    caret = mc_comp_caret(c);
+    start = mc_word_left(mc_cs(&c->text), c->text.n, caret);
+    if (start == caret) return;
+    mc_splice(&c->text, start, caret, "", 0);
+    c->caret = start;
+}
+
+void mc_composer_delete_word_forward(mc_composer *c) {
+    long caret, end;
+    if (mc_prepare_edit(c)) return;
+    caret = mc_comp_caret(c);
+    end = mc_word_right(mc_cs(&c->text), c->text.n, caret);
+    if (end == caret) return;
+    mc_splice(&c->text, caret, end, "", 0);
+    c->caret = caret;
+}
+
+/* Cut the selection into OUT; 0 when nothing was selected. */
+int mc_composer_cut(mc_composer *c, mc_buf *out) {
+    long s, e;
+    if (!mc_composer_selection(c, &s, &e)) return 0;
+    mc_set(out, c->text.p + s, e - s);
+    mc_splice(&c->text, s, e, "", 0);
+    c->caret = s;
+    c->select_all = 0;
+    c->anchor = -1;
+    return 1;
+}
+
+static int mc_push_bounded(mc_buf *o, const char *s, long n, long limit) {
+    if (o->n + n > limit) return 0;
+    mc_buf_put(o, s, n);
+    return 1;
+}
+
+/* Paste normalisation: CRLF/CR/LF become FORM, tabs stay, other controls go; stops at LIMIT. */
+static void mc_normalize_paste(const char *s, long n, int form, long limit, mc_buf *o) {
+    long i = 0;
+    mc_buf_reset(o);
+    while (i < n) {
+        int l;
+        unsigned c = mc_cp_at(s, n, i, &l);
+        if (c == '\r' || c == '\n') {
+            if (c == '\r' && i + 1 < n && s[i + 1] == '\n') l = 2;
+            if (!mc_push_bounded(o, form == MC_NEWLINE_CRLF ? "\r\n" : "\n", form == MC_NEWLINE_CRLF ? 2 : 1, limit)) return;
+        } else if (c == '\t') {
+            if (!mc_push_bounded(o, "\t", 1, limit)) return;
+        } else if (!mc_is_control(c)) {
+            if (!mc_push_bounded(o, s + i, l, limit)) return;
+        }
+        i += l;
+    }
+}
+
+void mc_paste_review_text(const char *s, long n, int form, mc_buf *out) { mc_normalize_paste(s, n, form, 1L << 40, out); }
+
+/* The host's own review-control newline: CRLF on Windows, LF elsewhere. */
+void mc_paste_review_text_host(const char *s, long n, mc_buf *out) {
+    mc_paste_review_text(s, n, mc_host_newline(), out);
+}
+
+void mc_composer_paste(mc_composer *c, const char *s, long n) {
+    mc_buf norm = {0};
+    mc_normalize_paste(s, n, MC_NEWLINE_LF, MC_PASTE_LIMIT_BYTES, &norm);
+    if (norm.n) mc_composer_insert(c, norm.p, norm.n);
+    mc_buf_free(&norm);
+}
+
+/* Replace the whole buffer with single-line text (breaks and tabs become one space, runs of
+   spaces collapse, controls go), caret at the end. */
+void mc_composer_replace_text(mc_composer *c, const char *s, long n) {
+    long i = 0;
+    int prev_space = 0;
+    c->select_all = 0;
+    c->anchor = -1;
+    mc_buf_reset(&c->text);
+    while (i < n) {
+        int l;
+        unsigned cp = mc_cp_at(s, n, i, &l);
+        const char *bytes = s + i;
+        long bl = l;
+        if (c->text.n + l > MC_PASTE_LIMIT_BYTES) break;
+        i += l;
+        if (cp == '\r' || cp == '\n' || cp == '\t') { cp = ' '; bytes = " "; bl = 1; }
+        else if (mc_is_control(cp)) continue;
+        if (cp == ' ' && prev_space) continue;
+        prev_space = cp == ' ';
+        mc_buf_put(&c->text, bytes, bl);
+    }
+    c->caret = c->text.n;
+}

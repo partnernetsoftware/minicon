@@ -19,6 +19,7 @@ Rules for this directory:
 | Path | What |
 | --- | --- |
 | `minicon.cx`, `src/*.cx` | the cx MiniCon. M1 so far: headless host (`src/host.cx`: poll loop, unix-socket control endpoint, cli and mux verbs), tabs on a pty with a pkgs/vt screen (`src/tab.cx`), the `cli`/`mux` client (`src/client.cx`), the internal control wire (`src/wire.cx`) |
+| `src/keymap.cx`, `src/composer.cx` | the input area's key table and editing rules (port of `minicon-core` keymap.rs / composer.rs); `tests/check-keymap.cx` (16) and `tests/check-composer.cx` (59) are the Rust unit tests 1:1 |
 | `cx.lock.tsv` | cx.com version + cx-pkgs commit |
 | `cxroot.tsv` | module roots (`P` rows resolve in `CX_PKGS`) |
 | `tests/parity.cx` | parity driver: runs case scripts against any MiniCon binary through `minicon cli` |

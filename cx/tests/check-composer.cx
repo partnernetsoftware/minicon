@@ -1,0 +1,464 @@
+/* cx/tests/check-composer.cx: the 59 unit tests of Rust minicon-core composer.rs (0.2.26), 1:1
+ * in order. Run: cx.com cx/tests/check-composer.cx -> "CHECK_COMPOSER pass=59 total=59". */
+#pragma cx use mc.buf
+#pragma cx use mc.composer
+
+static int ct_fail, ct_cases, ct_ok;
+static const char *ct_name;
+
+static void ct_begin(const char *name) { ct_name = name; ct_ok = 1; ct_cases++; }
+static void ct_end(void) { if (!ct_ok) ct_fail++; }
+static void ct_check(int ok, const char *what, long a, long b) {
+    if (!ok) { printf("FAIL %s: %s (%ld vs %ld)\n", ct_name, what, a, b); ct_ok = 0; }
+}
+#define EQ(a, b, what) do { long ct_a = (long)(a), ct_b = (long)(b); ct_check(ct_a == ct_b, what, ct_a, ct_b); } while (0)
+#define OK(x, what) ct_check((x) != 0, what, 0, 0)
+static void ct_str(const mc_buf *b, const char *want, const char *what) {
+    const char *got = b->p ? b->p : "";
+    if ((long)strlen(want) != b->n || memcmp(got, want, (size_t)b->n)) {
+        printf("FAIL %s: %s: got \"%.*s\" want \"%s\"\n", ct_name, what, (int)b->n, got, want);
+        ct_ok = 0;
+    }
+}
+#define TEXT(c) ((c)->text.p ? (c)->text.p : "")
+
+static mc_composer ct_c;
+
+/* state(text): caret at the end. draft_at(text, caret). */
+static mc_composer *ct_state(const char *t) {
+    mc_composer_free(&ct_c);
+    mc_composer_init(&ct_c);
+    mc_buf_str(&ct_c.text, t);
+    ct_c.caret = ct_c.text.n;
+    return &ct_c;
+}
+static mc_composer *ct_draft_at(const char *t, long caret) { ct_state(t); ct_c.caret = caret; return &ct_c; }
+static mc_composer *ct_default(void) { mc_composer_free(&ct_c); mc_composer_init(&ct_c); return &ct_c; }
+
+static long ct_after(const char *t, long caret, int move) {
+    static mc_composer c;
+    long r;
+    mc_composer_init(&c);
+    mc_buf_str(&c.text, t);
+    c.caret = caret;
+    mc_composer_move(&c, move);
+    r = c.caret;
+    mc_composer_free(&c);
+    return r;
+}
+
+static int ct_boundary(const char *s, long i) { long n = (long)strlen(s); return i <= 0 || i >= n || ((unsigned char)s[i] & 0xC0) != 0x80; }
+static long L(const char *s) { return (long)strlen(s); }
+
+static void ct_selection_text(mc_composer *c, const char *want, const char *what) {
+    long s, e;
+    if (!mc_composer_selection(c, &s, &e)) { if (want) { printf("FAIL %s: %s: no selection\n", ct_name, what); ct_ok = 0; } return; }
+    if (!want || (long)strlen(want) != e - s || memcmp(c->text.p + s, want, (size_t)(e - s))) {
+        printf("FAIL %s: %s: selection \"%.*s\"\n", ct_name, what, (int)(e - s), c->text.p + s);
+        ct_ok = 0;
+    }
+}
+
+static void ct_remember_sent(mc_composer *c, const char *line) {
+    mc_buf sent = {0};
+    mc_buf_reset(&c->text); mc_buf_str(&c->text, line); c->caret = c->text.n;
+    OK(mc_composer_take_submission(c, &sent), "a submission");
+    mc_composer_remember(c, sent.p, "t1");
+    mc_buf_free(&sent);
+}
+
+int main(void) {
+    mc_composer *c;
+    mc_buf out = {0};
+    long i, s, e;
+    int w;
+
+    ct_begin("word_motion_is_reversible_because_both_ends_land_on_word_starts");
+    { const char *t = "alpha beta gamma"; long k = 0, want[] = {6, 11, 16}, back[] = {11, 6, 0};
+      for (i = 0; i < 3; i++) { k = ct_after(t, k, MC_MOVE_WORD_RIGHT); EQ(k, want[i], "right"); }
+      for (i = 0; i < 3; i++) { k = ct_after(t, k, MC_MOVE_WORD_LEFT); EQ(k, back[i], "left"); } }
+    ct_end();
+
+    ct_begin("word_left_from_inside_a_word_reaches_its_own_start");
+    EQ(ct_after("alpha beta", 8, MC_MOVE_WORD_LEFT), 6, "inside"); EQ(ct_after("alpha beta", 6, MC_MOVE_WORD_LEFT), 0, "from start");
+    ct_end();
+
+    ct_begin("word_motion_crosses_line_boundaries");
+    EQ(ct_after("first line\nsecond line", 10, MC_MOVE_WORD_RIGHT), 11, "right"); EQ(ct_after("first line\nsecond line", 11, MC_MOVE_WORD_LEFT), 6, "left");
+    ct_end();
+
+    ct_begin("word_motion_stops_at_the_ends_instead_of_wrapping");
+    EQ(ct_after("alpha", 0, MC_MOVE_WORD_LEFT), 0, "a"); EQ(ct_after("alpha", 5, MC_MOVE_WORD_RIGHT), 5, "b");
+    EQ(ct_after("", 0, MC_MOVE_WORD_LEFT), 0, "c"); EQ(ct_after("", 0, MC_MOVE_WORD_RIGHT), 0, "d");
+    EQ(ct_after("alpha    ", 0, MC_MOVE_WORD_RIGHT), 9, "trailing");
+    ct_end();
+
+    ct_begin("word_motion_lands_on_character_boundaries_in_wide_text");
+    { const char *t = "你好 世界 abc"; long k = 0;
+      for (i = 0; i < 4; i++) { k = ct_after(t, k, MC_MOVE_WORD_RIGHT); OK(ct_boundary(t, k), "boundary right"); }
+      EQ(k, L(t), "end");
+      while (k > 0) { long nx = ct_after(t, k, MC_MOVE_WORD_LEFT); OK(nx < k, "progress"); OK(ct_boundary(t, nx), "boundary left"); if (nx >= k) break; k = nx; } }
+    ct_end();
+
+    ct_begin("draft_motion_ignores_lines_where_line_motion_respects_them");
+    { const char *t = "first\nsecond\nthird";
+      EQ(ct_after(t, 8, MC_MOVE_DRAFT_START), 0, "ds"); EQ(ct_after(t, 8, MC_MOVE_DRAFT_END), L(t), "de");
+      EQ(ct_after(t, 8, MC_MOVE_LINE_START), 6, "ls"); EQ(ct_after(t, 8, MC_MOVE_LINE_END), 12, "le"); }
+    ct_end();
+
+    ct_begin("a_word_delete_removes_what_its_motion_would_have_crossed");
+    { const char *t = "alpha beta gamma"; long st = ct_after(t, 11, MC_MOVE_WORD_LEFT), en = ct_after(t, 11, MC_MOVE_WORD_RIGHT);
+      char want[64];
+      c = ct_draft_at(t, 11); mc_composer_delete_word_back(c);
+      snprintf(want, sizeof want, "%.*s%s", (int)st, t, t + 11); { mc_buf w = {0}; mc_buf_str(&w, want); ct_str(&c->text, want, "back"); mc_buf_free(&w); }
+      EQ(c->caret, st, "back caret");
+      c = ct_draft_at(t, 11); mc_composer_delete_word_forward(c);
+      snprintf(want, sizeof want, "%.*s%s", 11, t, t + en); ct_str(&c->text, want, "forward"); EQ(c->caret, 11, "forward caret"); }
+    ct_end();
+
+    ct_begin("a_word_delete_with_a_selection_removes_only_the_selection");
+    c = ct_draft_at("alpha beta gamma", 16); c->anchor = 11; mc_composer_delete_word_back(c);
+    ct_str(&c->text, "alpha beta ", "text"); EQ(c->caret, 11, "caret");
+    ct_end();
+
+    ct_begin("a_word_delete_at_the_edge_changes_nothing");
+    c = ct_draft_at("alpha", 0); mc_composer_delete_word_back(c); ct_str(&c->text, "alpha", "back");
+    c = ct_draft_at("alpha", 5); mc_composer_delete_word_forward(c); ct_str(&c->text, "alpha", "forward");
+    ct_end();
+
+    ct_begin("character_cells_is_the_single_width_rule");
+    EQ(mc_character_cells('a'), 1, "a"); EQ(mc_character_cells(' '), 1, "space"); EQ(mc_character_cells(0x4e2d), 2, "cjk");
+    EQ(mc_character_cells(0xff21), 2, "fullwidth A"); EQ(mc_character_cells('\n'), 0, "break"); EQ(mc_character_cells('\t'), 1, "tab");
+    { const char *ts[] = {"", "a", "中文", "a中b", "a\nb"}; long sums[] = {0, 1, 4, 4, 2};
+      for (i = 0; i < 5; i++) EQ(mc_cells(ts[i], L(ts[i])), sums[i], "cells sum"); }
+    ct_end();
+
+    ct_begin("a_line_wider_than_the_box_shows_the_caret_not_its_beginning");
+    { const char *t = "0123456789abcdefghij"; mc_visible_window v = mc_visible_window_of(t, L(t), "", 0, L(t), 1, 10);
+      OK(v.truncated, "truncated"); OK(!strcmp(t + v.text, "cdefghij"), "shows the tail"); }
+    ct_end();
+
+    ct_begin("the_window_follows_the_caret_backwards");
+    { const char *t = "0123456789abcdefghij"; mc_visible_window v = mc_visible_window_of(t, L(t), "", 0, 0, 1, 10);
+      EQ(v.text, 0, "start"); OK(!v.truncated, "not truncated");
+      v = mc_visible_window_of(t, L(t), "", 0, 10, 1, 10); OK(v.text <= 10, "contains caret"); }
+    ct_end();
+
+    ct_begin("a_line_that_fits_is_shown_whole_and_unmarked");
+    { mc_visible_window v = mc_visible_window_of("echo ok", 7, "", 0, 7, 1, 40); EQ(v.text, 0, "text"); EQ(v.preedit, 0, "preedit"); EQ(v.truncated, 0, "trunc"); }
+    ct_end();
+
+    ct_begin("double_width_characters_are_charged_two_cells");
+    { const char *t = "中文中文中"; mc_visible_window v;
+      EQ(mc_cells(t, L(t)), 10, "cells"); v = mc_visible_window_of(t, L(t), "", 0, L(t), 1, 8);
+      OK(v.truncated, "truncated"); EQ(mc_cells(t + v.text, L(t) - v.text), 6, "shown"); OK(ct_boundary(t, v.text), "boundary"); }
+    ct_end();
+
+    ct_begin("a_preedit_filling_the_box_hides_the_committed_text_completely");
+    { const char *t = "committed", *p = "中文中文中文"; mc_visible_window v = mc_visible_window_of(t, L(t), p, L(p), L(t), 1, 6);
+      EQ(v.text, L(t), "text hidden"); OK(v.preedit > 0, "preedit offset"); OK(ct_boundary(p, v.preedit), "boundary"); }
+    ct_end();
+
+    ct_begin("text_after_the_caret_reserves_cells_even_though_it_is_not_painted");
+    { const char *t = "abcdefghij"; long width, k;
+      for (width = 3; width < 12; width++) for (k = 0; k <= L(t); k++) {
+          mc_visible_window v = mc_visible_window_of(t, L(t), "", 0, k, 1, width);
+          OK(v.text <= k, "caret inside");
+          if (v.text <= k) OK(v.truncated + mc_cells(t + v.text, k - v.text) + 1 <= width, "fits");
+      } }
+    ct_end();
+
+    ct_begin("a_box_with_no_room_yields_valid_empty_offsets");
+    { const char *t = "text", *p = "pre"; long width, ks[] = {0, 2, 4}; int j;
+      for (width = 0; width < 3; width++) for (j = 0; j < 3; j++) {
+          mc_visible_window v = mc_visible_window_of(t, 4, p, 3, ks[j], 1, width);
+          OK(ct_boundary(t, v.text), "text boundary"); OK(ct_boundary(p, v.preedit), "preedit boundary");
+      } }
+    ct_end();
+
+    ct_begin("the_visible_span_always_fits_the_box_it_was_measured_for");
+    { static char t[501], p[61]; long width, ks[] = {0, 1, 250, 500}; int j;
+      memset(t, 'a', 500); t[500] = 0; for (j = 0; j < 20; j++) memcpy(p + 3 * j, "中", 3); p[60] = 0;
+      for (width = 3; width < 40; width++) for (j = 0; j < 4; j++) {
+          mc_visible_window v = mc_visible_window_of(t, 500, p, 60, ks[j], 1, width);
+          long k = ks[j] > v.text ? ks[j] : v.text;
+          OK(v.truncated + mc_cells(t + v.text, k - v.text) + mc_cells(p + v.preedit, 60 - v.preedit) + 1 <= width, "fits");
+      } }
+    ct_end();
+
+    ct_begin("the_line_window_always_contains_the_caret_line");
+    { const char *ts[] = {"a", "a\nb", "first\nsecond\nthird", "中文\n中", "one\ntwo\n中文字\nfour\nfive", "trailing\n", "\n\n\n"};
+      long rows[] = {1, 2, 3, 4, 100}; int j, r;
+      for (j = 0; j < 7; j++) { const char *t = ts[j]; long n = L(t), total = mc_line_count(t, n), k;
+          for (k = 0; k <= n; k++) { if (!ct_boundary(t, k)) continue;
+              for (r = 0; r < 5; r++) { mc_visible_lines v = mc_visible_line_window(t, n, k, rows[r]); long cl = mc_line_index_at(t, n, k);
+                  OK(v.line_count >= 1, "a line"); OK(v.line_count <= rows[r], "no more than asked");
+                  OK(v.first_line + v.line_count <= total, "inside text"); OK(v.first_line <= cl && cl < v.first_line + v.line_count, "caret line");
+                  EQ(v.caret_row, cl - v.first_line, "caret row"); } } } }
+    ct_end();
+
+    ct_begin("typing_inserts_at_the_caret_rather_than_at_the_end");
+    c = ct_state("echo  ok"); c->caret = 5; mc_composer_insert(c, "HERE", 4); ct_str(&c->text, "echo HERE ok", "text"); EQ(c->caret, 9, "caret");
+    ct_end();
+
+    ct_begin("backspace_deletes_before_the_caret_and_delete_deletes_at_it");
+    c = ct_state("abcd"); c->caret = 2; mc_composer_backspace(c); ct_str(&c->text, "acd", "bs"); EQ(c->caret, 1, "bs caret");
+    mc_composer_delete_forward(c); ct_str(&c->text, "ad", "del"); EQ(c->caret, 1, "del caret");
+    ct_end();
+
+    ct_begin("deleting_at_either_edge_is_a_no_op_rather_than_a_panic");
+    c = ct_state("ab"); c->caret = 0; mc_composer_backspace(c); ct_str(&c->text, "ab", "bs"); c->caret = 2; mc_composer_delete_forward(c); ct_str(&c->text, "ab", "del");
+    ct_end();
+
+    ct_begin("the_caret_moves_by_characters_not_bytes");
+    c = ct_state("中a文");
+    mc_composer_move(c, MC_MOVE_LINE_START); EQ(c->caret, 0, "start");
+    mc_composer_move(c, MC_MOVE_RIGHT); EQ(c->caret, 3, "wide");
+    mc_composer_move(c, MC_MOVE_RIGHT); EQ(c->caret, 4, "a");
+    mc_composer_move(c, MC_MOVE_LEFT); EQ(c->caret, 3, "left");
+    mc_composer_move(c, MC_MOVE_LINE_END); EQ(c->caret, c->text.n, "end");
+    mc_composer_move(c, MC_MOVE_RIGHT); EQ(c->caret, c->text.n, "past end");
+    mc_composer_move(c, MC_MOVE_LINE_START); mc_composer_move(c, MC_MOVE_LEFT); EQ(c->caret, 0, "past start");
+    ct_end();
+
+    ct_begin("a_stale_caret_is_clamped_to_a_character_boundary");
+    c = ct_state("中"); c->caret = 999; mc_composer_insert(c, "x", 1); ct_str(&c->text, "中x", "insert");
+    c = ct_state("中"); c->caret = 1; mc_composer_backspace(c); ct_str(&c->text, "中", "bs"); OK(ct_boundary(TEXT(c), c->caret), "bs boundary");
+    c = ct_state("中x"); c->caret = 2; mc_composer_delete_forward(c); ct_str(&c->text, "x", "del"); OK(ct_boundary(TEXT(c), c->caret), "del boundary");
+    ct_end();
+
+    ct_begin("a_click_lands_on_the_character_under_the_pointer");
+    EQ(mc_caret_at_cell("abcdef", 6, 0, 0), 0, "0"); EQ(mc_caret_at_cell("abcdef", 6, 0, 2), 2, "2"); EQ(mc_caret_at_cell("abcdef", 6, 0, 99), 6, "past");
+    ct_end();
+
+    ct_begin("a_click_inside_a_wide_character_resolves_to_its_nearer_edge");
+    EQ(mc_caret_at_cell("中x", 4, 0, 0), 0, "left"); EQ(mc_caret_at_cell("中x", 4, 0, 1), 3, "right"); EQ(mc_caret_at_cell("中x", 4, 0, 2), 3, "x");
+    ct_end();
+
+    ct_begin("a_click_is_measured_from_the_first_visible_character");
+    EQ(mc_caret_at_cell("0123456789", 10, 4, 0), 4, "0"); EQ(mc_caret_at_cell("0123456789", 10, 4, 3), 7, "3");
+    ct_end();
+
+    ct_begin("every_click_offset_is_a_character_boundary");
+    for (i = 0; i < 12; i++) OK(ct_boundary("a中b文c", mc_caret_at_cell("a中b文c", L("a中b文c"), 0, i)), "boundary");
+    ct_end();
+
+    ct_begin("a_sent_line_can_be_recalled_and_resent");
+    c = ct_state(""); ct_remember_sent(c, "build"); ct_remember_sent(c, "test"); ct_remember_sent(c, "deploy");
+    OK(mc_composer_recall_previous(c), "r1"); ct_str(&c->text, "deploy", "newest");
+    OK(mc_composer_recall_previous(c), "r2"); ct_str(&c->text, "test", "test");
+    OK(mc_composer_recall_previous(c), "r3"); ct_str(&c->text, "build", "build"); EQ(c->caret, c->text.n, "caret end");
+    ct_end();
+
+    ct_begin("a_history_entry_can_be_jumped_to_directly_and_keeps_the_draft");
+    c = ct_state(""); mc_composer_remember(c, "build", "t1"); mc_composer_remember(c, "test", "t1"); mc_composer_remember(c, "deploy", "t1");
+    EQ(c->nhistory, 3, "count"); OK(!strcmp(c->history[0].text, "build") && !strcmp(c->history[2].text, "deploy"), "order");
+    mc_buf_reset(&c->text); mc_buf_str(&c->text, "half-typed"); c->caret = c->text.n;
+    OK(mc_composer_recall_entry(c, 0), "jump"); ct_str(&c->text, "build", "oldest"); EQ(c->caret, c->text.n, "caret");
+    OK(mc_composer_recall_next(c), "n1"); ct_str(&c->text, "test", "test");
+    OK(mc_composer_recall_next(c), "n2"); ct_str(&c->text, "deploy", "deploy");
+    OK(mc_composer_recall_next(c), "n3"); ct_str(&c->text, "half-typed", "draft");
+    OK(!mc_composer_recall_entry(c, 9), "out of range");
+    ct_end();
+
+    ct_begin("a_stored_line_keeps_the_destination_it_was_sent_to");
+    c = ct_state(""); mc_composer_remember(c, "cargo test", "build tab"); mc_composer_remember(c, "cargo test", "docs tab");
+    EQ(c->nhistory, 1, "one entry"); OK(!strcmp(c->history[0].destination, "docs tab"), "latest dest");
+    mc_composer_remember(c, "git status", "docs tab");
+    OK(!strcmp(c->history[0].destination, "docs tab") && !strcmp(c->history[1].destination, "docs tab"), "dests");
+    mc_composer_remember(c, "ls", ""); OK(c->history[2].destination[0] == 0, "empty dest");
+    ct_end();
+
+    ct_begin("returning_past_the_newest_entry_restores_the_draft");
+    c = ct_state(""); mc_composer_remember(c, "build", "t1"); mc_buf_str(&c->text, "half-typed"); c->caret = c->text.n;
+    OK(mc_composer_recall_previous(c), "prev"); ct_str(&c->text, "build", "build");
+    OK(mc_composer_recall_next(c), "next"); ct_str(&c->text, "half-typed", "draft"); EQ(c->caret, c->text.n, "caret");
+    OK(!mc_composer_recall_next(c), "nothing further");
+    ct_end();
+
+    ct_begin("recall_stops_at_the_ends_instead_of_wrapping");
+    c = ct_state(""); mc_composer_remember(c, "only", "t1"); OK(mc_composer_recall_previous(c), "first"); OK(!mc_composer_recall_previous(c), "floor"); ct_str(&c->text, "only", "only");
+    c = ct_state(""); OK(!mc_composer_recall_previous(c), "empty prev"); OK(!mc_composer_recall_next(c), "empty next");
+    ct_end();
+
+    ct_begin("editing_a_recalled_line_is_discarded_when_the_draft_returns");
+    c = ct_state("my draft"); mc_composer_remember(c, "git status", "t1");
+    OK(mc_composer_recall_previous(c), "prev"); ct_str(&c->text, "git status", "recalled");
+    mc_composer_insert(c, " --short", 8); ct_str(&c->text, "git status --short", "amended");
+    OK(mc_composer_recall_next(c), "next"); ct_str(&c->text, "my draft", "draft back"); EQ(c->caret, c->text.n, "caret"); EQ(c->recall, -1, "recall none");
+    OK(mc_composer_recall_previous(c), "prev2"); ct_str(&c->text, "git status", "again"); OK(mc_composer_recall_next(c), "next2"); ct_str(&c->text, "my draft", "draft again");
+    ct_end();
+
+    ct_begin("repeating_a_command_does_not_repeat_it_in_history");
+    c = ct_state(""); mc_composer_remember(c, "status", "t1"); mc_composer_remember(c, "status", "t1"); mc_composer_remember(c, "status\r", "t1");
+    mc_composer_recall_previous(c); ct_str(&c->text, "status", "status"); OK(!mc_composer_recall_previous(c), "one entry");
+    ct_end();
+
+    ct_begin("history_is_bounded_and_drops_the_oldest_first");
+    c = ct_state(""); for (i = 0; i < MC_MAX_HISTORY + 10; i++) { char line[32]; snprintf(line, sizeof line, "line %ld", i); mc_composer_remember(c, line, "t1"); }
+    EQ(c->nhistory, MC_MAX_HISTORY, "bounded"); OK(!strcmp(c->history[0].text, "line 10"), "oldest dropped");
+    ct_end();
+
+    ct_begin("sending_ends_the_recall");
+    c = ct_state(""); mc_composer_remember(c, "first", "t1"); mc_composer_remember(c, "second", "t1");
+    mc_composer_recall_previous(c); mc_composer_recall_previous(c); ct_str(&c->text, "first", "first");
+    OK(mc_composer_take_submission(c, &out), "submission"); mc_composer_remember(c, out.p, "t1");
+    OK(mc_composer_recall_previous(c), "prev"); ct_str(&c->text, "first", "newest");
+    ct_end();
+
+    ct_begin("a_recalled_line_is_not_left_selected");
+    c = ct_state(""); mc_composer_remember(c, "cargo test", "t1"); mc_composer_select_all(c); mc_composer_recall_previous(c);
+    OK(!c->select_all, "not selected"); mc_composer_insert(c, " --release", 10); ct_str(&c->text, "cargo test --release", "extended");
+    ct_end();
+
+    ct_begin("selected_input_replaces_the_whole_buffer");
+    c = ct_state("old"); mc_composer_select_all(c); mc_composer_insert(c, "new", 3); ct_str(&c->text, "new", "text"); OK(!c->select_all, "cleared"); EQ(c->caret, 3, "caret");
+    ct_end();
+
+    ct_begin("all_insert_paths_bound_total_bytes_at_a_utf8_boundary");
+    { static char big[MC_COMPOSER_LIMIT_BYTES * 3 + 1]; long k;
+      c = ct_default(); for (k = 0; k < MC_COMPOSER_LIMIT_BYTES - 2; k++) mc_buf_ch(&c->text, 'a'); c->caret = c->text.n;
+      mc_composer_insert(c, "中文", 6); EQ(c->text.n, MC_COMPOSER_LIMIT_BYTES - 2, "no partial char");
+      mc_composer_insert(c, "bcdef", 5); EQ(c->text.n, MC_COMPOSER_LIMIT_BYTES, "full"); OK(!memcmp(c->text.p + c->text.n - 2, "bc", 2), "ends bc");
+      mc_composer_paste(c, "ignored", 7); EQ(c->text.n, MC_COMPOSER_LIMIT_BYTES, "paste ignored");
+      mc_composer_select_all(c); for (k = 0; k < MC_COMPOSER_LIMIT_BYTES; k++) memcpy(big + 3 * k, "中", 3);
+      mc_composer_insert(c, big, 3L * MC_COMPOSER_LIMIT_BYTES); OK(c->text.n <= MC_COMPOSER_LIMIT_BYTES, "bounded"); EQ(c->text.n % 3, 0, "whole chars"); }
+    ct_end();
+
+    ct_begin("shift_left_right_builds_and_reports_a_selection");
+    c = ct_state("hello"); mc_composer_extend(c, MC_MOVE_LEFT); mc_composer_extend(c, MC_MOVE_LEFT);
+    EQ(c->anchor, 5, "anchor"); EQ(c->caret, 3, "caret"); OK(mc_composer_selection(c, &s, &e) && s == 3 && e == 5, "bounds");
+    ct_selection_text(c, "lo", "lo"); mc_composer_extend(c, MC_MOVE_RIGHT); ct_selection_text(c, "o", "o");
+    ct_end();
+
+    ct_begin("a_plain_arrow_collapses_the_selection");
+    c = ct_state("hello"); mc_composer_extend(c, MC_MOVE_LEFT); OK(mc_composer_selection(c, &s, &e), "selected");
+    mc_composer_move(c, MC_MOVE_LEFT); EQ(c->anchor, -1, "anchor none"); OK(!mc_composer_selection(c, &s, &e), "collapsed");
+    ct_end();
+
+    ct_begin("typing_replaces_the_selection");
+    c = ct_state("hello"); mc_composer_extend(c, MC_MOVE_LEFT); mc_composer_extend(c, MC_MOVE_LEFT); mc_composer_insert(c, "p", 1);
+    ct_str(&c->text, "help", "text"); EQ(c->caret, 4, "caret"); OK(!mc_composer_selection(c, &s, &e), "no selection");
+    ct_end();
+
+    ct_begin("backspace_deletes_the_selection");
+    c = ct_state("hello"); mc_composer_extend(c, MC_MOVE_LEFT); mc_composer_extend(c, MC_MOVE_LEFT); mc_composer_backspace(c);
+    ct_str(&c->text, "hel", "text"); EQ(c->caret, 3, "caret");
+    ct_end();
+
+    ct_begin("shift_up_down_selects_by_line_keeping_the_column");
+    c = ct_state("abcd\nefgh\nijkl"); c->caret = 7; mc_composer_extend(c, MC_MOVE_UP);
+    EQ(c->anchor, 7, "anchor"); EQ(c->caret, 2, "caret"); ct_selection_text(c, "cd\nef", "up");
+    mc_composer_move(c, MC_MOVE_LINE_START); mc_composer_extend(c, MC_MOVE_DOWN); EQ(c->caret, 5, "down caret"); ct_selection_text(c, "abcd\n", "down");
+    ct_end();
+
+    ct_begin("home_and_end_are_line_relative");
+    c = ct_state("abcd\nefgh"); c->caret = 7; mc_composer_move(c, MC_MOVE_LINE_START); EQ(c->caret, 5, "home"); mc_composer_move(c, MC_MOVE_LINE_END); EQ(c->caret, 9, "end");
+    ct_end();
+
+    ct_begin("copy_and_cut_require_a_selection");
+    c = ct_state("copy me"); ct_selection_text(c, 0, "none"); mc_composer_select_all(c); ct_selection_text(c, "copy me", "all");
+    OK(mc_composer_cut(c, &out), "cut"); ct_str(&out, "copy me", "cut text"); EQ(c->text.n, 0, "empty"); EQ(c->caret, 0, "caret");
+    ct_end();
+
+    ct_begin("paste_keeps_soft_newlines_and_filters_controls");
+    c = ct_state("replace"); mc_composer_select_all(c); mc_composer_paste(c, "a\r\nb\t\033c\nd", 10);
+    ct_str(&c->text, "a\nb\tc\nd", "text"); EQ(mc_line_count(TEXT(c), c->text.n), 3, "lines"); OK(!c->select_all, "cleared");
+    ct_end();
+
+    ct_begin("paste_review_display_accepts_both_newline_contracts_on_every_host");
+    { const char *in = "中\nb\r\nc\rd\t\033e";
+      mc_paste_review_text(in, L(in), MC_NEWLINE_LF, &out); ct_str(&out, "中\nb\nc\nd\te", "lf");
+      mc_paste_review_text(in, L(in), MC_NEWLINE_CRLF, &out); ct_str(&out, "中\r\nb\r\nc\r\nd\te", "crlf"); }
+    ct_end();
+
+    ct_begin("paste_review_display_uses_the_host_editor_newline_so_it_paints_rows");
+    mc_paste_review_text_host("a\nb\r\nc\rd\t\033e", 12, &out);
+#ifdef _WIN32
+    ct_str(&out, "a\r\nb\r\nc\r\nd\te", "host");
+#else
+    ct_str(&out, "a\nb\nc\nd\te", "host");
+#endif
+    mc_paste_review_text_host("\033", 1, &out); ct_str(&out, "", "esc only");
+    ct_end();
+
+    ct_begin("replace_text_is_single_line_and_puts_the_caret_at_the_end");
+    c = ct_state("old"); mc_composer_select_all(c); mc_composer_replace_text(c, "cu33o\nmarker", 12);
+    ct_str(&c->text, "cu33o marker", "text"); OK(!c->select_all, "cleared"); EQ(c->caret, c->text.n, "caret");
+    ct_end();
+
+    ct_begin("a_failed_submission_round_trips_every_draft_shape");
+    { const char *drafts[] = {"echo ok", "first\nsecond", "first\nsecond\n", "\n", "\n\n", "trailing \n\n", "中文\n字", "a\nb\nc\nd"}; int j;
+      for (j = 0; j < 8; j++) { mc_buf sub = {0}, again = {0}; long crs = 0, nls = 0, k; char want[64];
+          c = ct_state(drafts[j]); OK(mc_composer_take_submission(c, &sub), "submits");
+          for (k = 0; k < sub.n; k++) { OK(sub.p[k] != '\n', "no soft newline"); if (sub.p[k] == '\r') crs++; }
+          for (k = 0; k < L(drafts[j]); k++) if (drafts[j][k] == '\n') nls++;
+          OK(sub.n && sub.p[sub.n - 1] == '\r', "ends in Enter"); EQ(crs, nls + 1, "one Enter per break plus one");
+          mc_composer_restore_failed(c, sub.p, sub.n, "PTY is closed"); ct_str(&c->text, drafts[j], "round trip");
+          OK(c->has_error && !strcmp(c->submit_error.p, "PTY is closed"), "error"); OK(c->focused, "refocused"); EQ(c->preedit.n, 0, "preedit"); OK(!c->select_all, "select");
+          OK(mc_composer_take_submission(c, &again), "again");
+          for (k = 0; drafts[j][k]; k++) want[k] = drafts[j][k] == '\n' ? '\r' : drafts[j][k]; want[k] = '\r'; want[k + 1] = 0;
+          ct_str(&again, want, "retry matches");
+          mc_buf_free(&sub); mc_buf_free(&again); } }
+    ct_end();
+
+    ct_begin("restoring_a_submission_without_a_trailing_enter_keeps_every_character");
+    c = ct_default(); mc_composer_restore_failed(c, "plain", 5, "boom"); ct_str(&c->text, "plain", "plain");
+    c = ct_default(); mc_composer_restore_failed(c, "one\rtwo", 7, "boom"); ct_str(&c->text, "one\ntwo", "interior");
+    c = ct_default(); mc_composer_restore_failed(c, "\r", 1, "boom"); ct_str(&c->text, "", "lone enter");
+    ct_end();
+
+    ct_begin("cancel_and_submit_clear_transient_state_atomically");
+    c = ct_default(); mc_buf_str(&c->text, "echo ok"); mc_buf_str(&c->preedit, "中"); c->focused = 1; c->select_all = 1;
+    c->has_error = 1; mc_buf_str(&c->submit_error, "old failure"); c->caret = 7;
+    OK(mc_composer_take_submission(c, &out), "sub"); ct_str(&out, "echo ok\r", "wire"); EQ(c->text.n, 0, "text"); EQ(c->preedit.n, 0, "preedit");
+    OK(!c->select_all, "select"); OK(!c->has_error, "error cleared"); OK(c->focused, "focus kept");
+    mc_composer_restore_failed(c, "retry\r", 6, "PTY is closed"); ct_str(&c->text, "retry", "retry"); OK(c->has_error, "error"); OK(c->focused, "focused");
+    mc_composer_restore_failed(c, "one\rtwo\r", 8, "PTY is closed"); ct_str(&c->text, "one\ntwo", "two lines");
+    mc_buf_reset(&c->preedit); mc_buf_str(&c->preedit, "文"); c->select_all = 1; mc_composer_cancel_focus(c);
+    OK(!c->focused, "unfocused"); EQ(c->preedit.n, 0, "preedit"); OK(!c->select_all, "select"); OK(!c->has_error, "error");
+    ct_end();
+
+    ct_begin("a_stored_newline_is_submitted_as_a_carriage_return");
+    c = ct_default(); mc_composer_insert(c, "first", 5); mc_composer_insert(c, "\n", 1); mc_composer_insert(c, "second", 6);
+    OK(mc_composer_take_submission(c, &out), "sub"); ct_str(&out, "first\rsecond\r", "wire");
+    ct_end();
+
+    ct_begin("a_soft_newline_inserts_at_the_caret_not_only_at_the_end");
+    c = ct_state("abcd"); mc_composer_move(c, MC_MOVE_LINE_START); mc_composer_move(c, MC_MOVE_RIGHT); mc_composer_move(c, MC_MOVE_RIGHT); EQ(c->caret, 2, "caret 2");
+    mc_composer_insert(c, "\n", 1); ct_str(&c->text, "ab\ncd", "split"); EQ(c->caret, 3, "after break"); EQ(mc_line_count(TEXT(c), c->text.n), 2, "lines");
+    mc_composer_insert(c, "XY\nZ", 4); ct_str(&c->text, "ab\nXY\nZcd", "block"); EQ(c->caret, 7, "caret 7"); OK(ct_boundary(TEXT(c), c->caret), "boundary");
+    OK(mc_composer_take_submission(c, &out), "sub"); ct_str(&out, "ab\rXY\rZcd\r", "wire");
+    ct_end();
+
+    ct_begin("soft_lines_keep_the_caret_row_visible");
+    { const char *t = "first\nsecond\nthird"; mc_visible_lines v;
+      EQ(mc_line_count(t, L(t)), 3, "count");
+      mc_line_range(t, L(t), 0, &s, &e); OK(s == 0 && e == 5, "r0"); mc_line_range(t, L(t), 1, &s, &e); OK(s == 6 && e == 12, "r1");
+      mc_line_range(t, L(t), 2, &s, &e); OK(s == 13 && e == 18, "r2"); EQ(mc_line_index_at(t, L(t), 8), 1, "index");
+      EQ(mc_line_count("first\n", 6), 2, "trailing"); mc_line_range("first\n", 6, 1, &s, &e); OK(s == 6 && e == 6, "empty last");
+      v = mc_visible_line_window(t, L(t), L(t), 2); OK(v.first_line == 1 && v.line_count == 2 && v.caret_row == 1, "end");
+      v = mc_visible_line_window(t, L(t), 8, 2); OK(v.first_line == 0 && v.line_count == 2 && v.caret_row == 1, "middle"); }
+    ct_end();
+
+    ct_begin("an_empty_composer_does_not_submit_a_bare_enter");
+    c = ct_default(); OK(!mc_composer_take_submission(c, &out), "none");
+    c = ct_state("\n"); OK(mc_composer_take_submission(c, &out), "break"); ct_str(&out, "\r\r", "two Enters");
+    c = ct_state("echo one"); mc_composer_remember(c, "echo one", "t1"); mc_composer_recall_previous(c); mc_buf_reset(&c->draft); mc_buf_str(&c->draft, "half typed");
+    mc_composer_take_submission(c, &out); EQ(c->recall, -1, "recall none"); EQ(c->draft.n, 0, "draft cleared");
+    ct_end();
+
+    ct_begin("word_bounds_selects_the_non_whitespace_token");
+    { const char *t = "cd /usr/local/bin"; long n = L(t);
+      mc_word_bounds(t, n, 0, &s, &e); OK(s == 0 && e == 2, "0"); mc_word_bounds(t, n, 1, &s, &e); OK(s == 0 && e == 2, "1");
+      mc_word_bounds(t, n, 8, &s, &e); OK(s == 3 && e == 17, "path"); mc_word_bounds(t, n, 2, &s, &e); OK(s == 0 && e == 2, "after word");
+      mc_word_bounds("a   b", 5, 2, &s, &e); OK(s == 1 && e == 4, "spaces"); mc_word_bounds(t, n, 17, &s, &e); OK(s == 3 && e == 17, "end");
+      mc_word_bounds("", 0, 0, &s, &e); OK(s == 0 && e == 0, "empty"); mc_word_bounds("你好 world", L("你好 world"), 0, &s, &e); OK(s == 0 && e == 6, "cjk"); }
+    ct_end();
+
+    (void)w;
+    mc_buf_free(&out);
+    mc_composer_free(&ct_c);
+    printf("CHECK_COMPOSER pass=%d total=%d\n", ct_cases - ct_fail, ct_cases);
+    return ct_fail != 0;
+}

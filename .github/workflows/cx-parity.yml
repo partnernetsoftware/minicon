@@ -39,7 +39,13 @@ jobs:
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/parity.cx -o "$RUNNER_TEMP/parity-${t/\//-}"
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/vt-replay.cx -o "$RUNNER_TEMP/vt-replay-${t/\//-}"
             "$RUNNER_TEMP/cx.com" -b "$t" cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx-${t/\//-}"
+            "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/check-keymap.cx -o "$RUNNER_TEMP/check-keymap-${t/\//-}"
+            "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/check-composer.cx -o "$RUNNER_TEMP/check-composer-${t/\//-}"
           done
+      - name: Composer and keymap unit tests (ported from minicon-core, T1.5)
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/check-keymap.cx
+          "$RUNNER_TEMP/cx.com" cx/tests/check-composer.cx
       - name: VT trace corpus through pkgs/vt (cx build, T1.1)
         run: '"$RUNNER_TEMP/cx.com" cx/tests/vt-replay.cx -- cx/tests/vt'
       - name: Fetch released Rust MiniCon
@@ -92,6 +98,10 @@ jobs:
           git -C "$CX_PKGS" checkout -q FETCH_HEAD
       - name: Build the cx MiniCon
         run: '"$RUNNER_TEMP/cx.com" -b osx/arm64 cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx"'
+      - name: Composer and keymap unit tests
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/check-keymap.cx
+          "$RUNNER_TEMP/cx.com" cx/tests/check-composer.cx
       - name: Parity cases against the cx build
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
