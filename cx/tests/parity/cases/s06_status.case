@@ -1,0 +1,7 @@
+# Rust: status_reports_the_machine_without_opening_a_window
+run --status
+rc 0
+has minicon\s
+has \s\spty backend
+has \s\sfont
+has \s\sdiagnostics

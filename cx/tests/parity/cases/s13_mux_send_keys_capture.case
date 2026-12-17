@@ -1,0 +1,13 @@
+# milestone: M3 in Rust (attached window); the cx host must pass it headless in M1
+# Rust: mux_send_keys_reach_the_child_and_capture_pane_returns_its_output
+start --cols 80 --rows 24 -e /bin/sh
+# Rust 0.2.26 refuses mux verbs while the window is detached.
+cli attach-gui
+rc 0
+run mux --control {ep} send-keys -t 0 -l "echo MUX_OUT_$((7*6))"
+rc 0
+run mux --control {ep} send-keys -t 0 Enter
+rc 0
+run mux --control {ep} capture-pane -t 0 -p
+poll 5000 MUX_OUT_42
+has echo MUX_OUT_$((7*6))

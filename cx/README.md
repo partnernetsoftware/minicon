@@ -45,11 +45,15 @@ One step per line; `#` starts a comment.
 | --- | --- |
 | `start ARGS...` | start `[wrap] BIN --headless --control EP ARGS`, wait until `cli list-tabs` answers (15 s) |
 | `cli ARGS...` | run `BIN cli --control EP ARGS`; keep exit code and output |
-| `rc N` | last exit code is N |
+| `run ARGS...` | run `BIN ARGS` directly (no `cli`, no wrap) |
+| `wrun ARGS...` | run `[wrap] BIN ARGS` to completion (a second host, a failing start) |
+| `rc N` / `rcnot N` | last exit code is / is not N |
 | `has TEXT` / `lacks TEXT` | last output contains / does not contain TEXT (rest of line) |
-| `poll MS TEXT` | re-run the last `cli` every 100 ms until its output has TEXT |
+| `poll MS TEXT` | re-run the last `cli`/`run`/`wrun` every 100 ms until its output has TEXT |
 | `sleep MS` | pause |
 | `stop` | `close-window`, then kill the host's process group |
 
 Arguments split on blanks, `"..."` groups, escapes `\r \n \t \e \\ \" \s`.
+`{ep}` expands to the control endpoint and `{dir}` to the scratch directory.
+Every command runs under a 60 s deadline, so a hang fails the case.
 Before trusting a new case, break its expectation once and watch it fail.

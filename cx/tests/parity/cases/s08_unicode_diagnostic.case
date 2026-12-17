@@ -1,0 +1,4 @@
+# Rust: offline_cli_preserves_unicode_diagnostics_through_redirected_stderr
+run --未知选项
+rc 2
+has --未知选项

@@ -1,0 +1,9 @@
+# Rust: dash_e_passthrough_retains_final_screen_after_child_exit
+# The child's last output and exit code stay after it exits; the host stays up.
+start --cols 80 --rows 24 -e /bin/sh -c "echo DASH_E_PASSTHROUGH_MARKER"
+cli list-tabs
+poll 5000 "child_exit_code": 0
+cli capture-pane
+has DASH_E_PASSTHROUGH_MARKER
+cli list-tabs
+rc 0

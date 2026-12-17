@@ -16,13 +16,18 @@
  *   start ARGS...        start the host: [wrap] BIN --headless --control EP ARGS,
  *                        then wait up to 15 s until `cli list-tabs` answers
  *   cli ARGS...          run BIN cli --control EP ARGS; remember exit code and output
+ *   run ARGS...          run BIN ARGS (no cli prefix, no wrap); same bookkeeping as cli
+ *   wrun ARGS...         run [wrap] BIN ARGS to completion (a second host, a failing start)
  *   rc N                 last cli exit code is N
+ *   rcnot N              last cli exit code is not N
  *   has TEXT             last cli output contains TEXT (rest of line, escapes decoded)
  *   lacks TEXT           last cli output does not contain TEXT
- *   poll MS TEXT         re-run the last cli every 100 ms until its output has TEXT
+ *   poll MS TEXT         re-run the last cli/run/wrun every 100 ms until its output has TEXT
  *   sleep MS             pause
  *   stop                 close the host (close-window, then kill its process group)
  * Arguments split on blanks; "double quotes" group; escapes \r \n \t \e \\ \" \s (space).
+ * In arguments {ep} is the control endpoint and {dir} the scratch directory.
+ * Every command runs under a 60 s deadline; a hang fails the case instead of the run.
  */
 #pragma cx use sys.proc
 #pragma cx use sys.fs
@@ -38,6 +43,7 @@ static char g_out[OUTCAP];
 static int g_rc = -1;
 static char *g_last[MAXA];
 static int g_nlast;
+static int g_kind;   /* last command: 0 cli, 1 run, 2 wrun */
 static sy_child_t g_host;
 static int g_host_up;
 
@@ -97,28 +103,53 @@ static char *dupstr(const char *s) {
     return d;
 }
 
-/* Run BIN cli --control EP ARGS; sets g_rc and g_out. */
-static int run_cli(char **args, int n) {
-    char *av[MAXA + 4];
+/* Run [wrap] BIN [cli --control EP] ARGS by KIND (0 cli, 1 run, 2 wrun); sets g_rc and g_out. */
+static int run_kind(int kind, char **args, int n) {
+    char *av[MAXA + 24];
     sy_spawn_t o;
     sy_exit_t st;
     int i, k = 0, cut = 0, r;
-    av[k++] = g_bin; av[k++] = "cli"; av[k++] = "--control"; av[k++] = g_ep;
-    for (i = 0; i < n && k < MAXA + 3; i++) av[k++] = args[i];
+    if (kind == 2) for (i = 0; i < g_nwrap; i++) av[k++] = g_wrap[i];
+    av[k++] = g_bin;
+    if (kind == 0) { av[k++] = "cli"; av[k++] = "--control"; av[k++] = g_ep; }
+    for (i = 0; i < n && k < MAXA + 23; i++) av[k++] = args[i];
     av[k] = 0;
     sy_spawn_init(&o);
-    o.argv = av; o.flags = SY_SPAWN_NO_PATH; o.in_fd = SY_STDIO_NULL; o.deadline_ms = 60000;
+    o.argv = av; o.flags = kind == 2 && g_nwrap ? 0 : SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_NULL; o.deadline_ms = 60000;
     memset(&st, 0, sizeof st);
     r = sy_proc_run_capture(&o, g_out, OUTCAP, &cut, &st);
     if (r < 0) { snprintf(g_out, OUTCAP, "spawn failed %d", r); g_rc = -1; return -1; }
-    g_rc = st.exited ? st.code : 128 + st.sig;
+    g_rc = st.timed_out ? 124 : st.exited ? st.code : 128 + st.sig;
     return 0;
+}
+
+static int run_cli(char **args, int n) { return run_kind(0, args, n); }
+
+/* Copy of S with {ep} and {dir} expanded. */
+static char *expand(const char *s) {
+    char buf[4096];
+    size_t w = 0;
+    while (*s && w < sizeof buf - 1) {
+        const char *v = 0;
+        int skip = 0;
+        if (!strncmp(s, "{ep}", 4)) { v = g_ep; skip = 4; }
+        else if (!strncmp(s, "{dir}", 5)) { v = g_dir; skip = 5; }
+        if (v) {
+            while (*v && w < sizeof buf - 1) buf[w++] = *v++;
+            s += skip;
+        } else {
+            buf[w++] = *s++;
+        }
+    }
+    buf[w] = 0;
+    return dupstr(buf);
 }
 
 static void remember(char **args, int n) {
     int i;
     for (i = 0; i < g_nlast; i++) free(g_last[i]);
-    for (i = 0; i < n && i < MAXA - 1; i++) g_last[i] = dupstr(args[i]);
+    for (i = 0; i < n && i < MAXA - 1; i++) g_last[i] = expand(args[i]);
     g_nlast = i;
 }
 
@@ -145,7 +176,7 @@ static int start_host(char **args, int n, char *why, int cap) {
     char log[640];
     for (i = 0; i < g_nwrap; i++) av[k++] = g_wrap[i];
     av[k++] = g_bin; av[k++] = "--headless"; av[k++] = "--control"; av[k++] = g_ep;
-    for (i = 0; i < n && k < MAXA + 20; i++) av[k++] = args[i];
+    for (i = 0; i < n && k < MAXA + 20; i++) av[k++] = expand(args[i]);
     av[k] = 0;
     snprintf(log, sizeof log, "%s/host.log", g_dir);
     sy_spawn_init(&o);
@@ -190,16 +221,22 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
         if (!n) continue;
         if (!strcmp(av[0], "start")) {
             if (start_host(av + 1, n - 1, why, cap)) { ok = -1; break; }
-        } else if (!strcmp(av[0], "cli")) {
+        } else if (!strcmp(av[0], "cli") || !strcmp(av[0], "run") || !strcmp(av[0], "wrun")) {
+            g_kind = av[0][0] == 'c' ? 0 : av[0][0] == 'r' ? 1 : 2;
             remember(av + 1, n - 1);
-            run_cli(g_last, g_nlast);
+            run_kind(g_kind, g_last, g_nlast);
         } else if (!strcmp(av[0], "rc")) {
             if (n < 2 || g_rc != atoi(av[1])) {
                 snprintf(why, cap, "rc %d want %s: %.200s", g_rc, n < 2 ? "?" : av[1], g_out);
                 ok = -1; break;
             }
+        } else if (!strcmp(av[0], "rcnot")) {
+            if (n < 2 || g_rc == atoi(av[1])) {
+                snprintf(why, cap, "rc %d must differ from %s: %.200s", g_rc, n < 2 ? "?" : av[1], g_out);
+                ok = -1; break;
+            }
         } else if (!strcmp(av[0], "has") || !strcmp(av[0], "lacks")) {
-            char *t = rest(copy);
+            char *t = expand(rest(copy));
             int found = strstr(g_out, t) != 0, want = av[0][0] == 'h';
             if (found != want) {
                 snprintf(why, cap, "%s \"%s\" in: %.300s", want ? "missing" : "unexpected", t, g_out);
@@ -210,9 +247,9 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
             char *t;
             if (n < 3) { snprintf(why, cap, "poll needs MS TEXT"); ok = -1; break; }
             ms = atol(av[1]);
-            t = rest(rest(copy));
+            t = expand(rest(rest(copy)));
             for (;;) {
-                run_cli(g_last, g_nlast);
+                run_kind(g_kind, g_last, g_nlast);
                 if (strstr(g_out, t)) break;
                 if (sy_now_ms() - t0 > ms) {
                     snprintf(why, cap, "poll timeout for \"%s\": %.300s", t, g_out);

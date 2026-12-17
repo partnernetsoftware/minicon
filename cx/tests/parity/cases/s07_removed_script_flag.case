@@ -1,0 +1,4 @@
+# Rust: removed_script_flag_fails_fast_without_opening_a_window
+run --no-activate --script {dir}/journey.json
+rc 2
+has unknown argument '--script'

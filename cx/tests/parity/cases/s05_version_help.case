@@ -1,0 +1,10 @@
+# Rust: version_and_help_are_synchronous_and_never_open_a_window
+# --version and --help answer without a display, PTY or host.
+run --version
+rc 0
+has minicon\s
+run --help
+rc 0
+has send-paste
+has --emit-snapshot
+lacks --script

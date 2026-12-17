@@ -1,0 +1,5 @@
+# Rust: spawned_shell_receives_its_own_control_endpoint_as_minicon_control
+start --cols 120 --rows 24 -e /bin/sh
+cli send-text "printf 'MUX_ENV_%s\\n' \"$MINICON_CONTROL\"\r"
+cli capture-pane
+poll 5000 MUX_ENV_{ep}

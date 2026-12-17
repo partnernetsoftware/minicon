@@ -1,0 +1,8 @@
+# Rust: mux_bounded_refusals_exit_nonzero_and_leave_the_workspace_untouched (one refusal)
+start --cols 80 --rows 24 -e /bin/sh
+run mux --control {ep} kill-window -t 9
+rcnot 0
+has out of range
+cli list-tabs
+rc 0
+has "id": "@1"

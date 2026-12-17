@@ -1,0 +1,4 @@
+# Rust: nonexistent_program_via_dash_e_exits_cleanly_instead_of_hanging (Unix branch)
+# A child that cannot be spawned ends the host with exit 1 instead of hanging.
+wrun --no-activate --control {ep} -e definitely-not-a-real-program-minicon-test
+rc 1
