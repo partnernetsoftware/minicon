@@ -1,0 +1,98 @@
+/* cx/tests/check-pe-floor.cx: T2.5 floor check on a built Windows MiniCon.
+ * Every kernel32 import of EXE must have a row in FLOOR (cx's facts/win-floor-imports.tsv,
+ * columns name, min_nt, note) with min_nt at most 6.1 (Windows 7 SP1, the cx floor). Newer APIs
+ * (ConPTY, the precise clock) must be resolved at run time, so they never show up here.
+ * Run from the repository root:
+ *   cx.com cx/tests/check-pe-floor.cx -- FLOOR.tsv EXE...  -> "PE_FLOOR exe=... kernel32=N PASS" */
+#pragma cx use sys.fs
+#pragma cx use mem.heap
+
+static unsigned char *pf_b;
+static int64_t pf_n;
+static unsigned pf_u16(int64_t o) { return o + 2 <= pf_n ? (unsigned)(pf_b[o] | pf_b[o + 1] << 8) : 0; }
+static unsigned pf_u32(int64_t o) { return o + 4 <= pf_n ? pf_u16(o) | pf_u16(o + 2) << 16 : 0; }
+static unsigned long long pf_u64(int64_t o) { return pf_u32(o) | (unsigned long long)pf_u32(o + 4) << 32; }
+
+static int64_t pf_nsec, pf_sec;
+static int64_t pf_off(unsigned rva) {
+    int64_t i;
+    for (i = 0; i < pf_nsec; i++) {
+        int64_t s = pf_sec + 40 * i;
+        unsigned vs = pf_u32(s + 8), va = pf_u32(s + 12), rs = pf_u32(s + 16), ro = pf_u32(s + 20);
+        unsigned span = vs > rs ? vs : rs;
+        if (rva >= va && rva < va + span) return (int64_t)(rva - va) + ro;
+    }
+    return -1;
+}
+
+/* The floor table: name -> min_nt as major*10+minor. */
+static char *pf_floor;
+static int pf_floor_ok(const char *name) {
+    const char *p = pf_floor;
+    size_t n = strlen(name);
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        if (!strncmp(p, name, n) && p[n] == '\t') {
+            int maj = 0, min = 0;
+            const char *v = p + n + 1;
+            while (*v >= '0' && *v <= '9') maj = maj * 10 + (*v++ - '0');
+            if (*v == '.') v++;
+            while (*v >= '0' && *v <= '9') min = min * 10 + (*v++ - '0');
+            return maj * 10 + min <= 61;
+        }
+        p = e ? e + 1 : 0;
+    }
+    return 0;
+}
+
+static int pf_check(const char *exe) {
+    int64_t pe, opt, o;
+    unsigned irva;
+    int k32 = 0, bad = 0;
+    free(pf_b); pf_b = 0;
+    if (sy_read_file(exe, &pf_b, &pf_n, 64 << 20) < 0) { printf("PE_FLOOR FAIL cannot read %s\n", exe); return 1; }
+    pe = pf_u32(0x3c);
+    if (pf_u32(pe) != 0x4550) { printf("PE_FLOOR FAIL %s is no PE\n", exe); return 1; }
+    pf_nsec = pf_u16(pe + 6);
+    opt = pe + 24;
+    pf_sec = opt + pf_u16(pe + 20);
+    if (pf_u16(opt) != 0x20b) { printf("PE_FLOOR FAIL %s is not PE32+\n", exe); return 1; }
+    irva = pf_u32(opt + 112 + 8);
+    o = pf_off(irva);
+    for (; o >= 0 && pf_u32(o + 12); o += 20) {
+        int64_t dn = pf_off(pf_u32(o + 12));
+        unsigned ilt = pf_u32(o) ? pf_u32(o) : pf_u32(o + 16);
+        int64_t t = pf_off(ilt);
+        const char *dll = dn >= 0 ? (const char *)pf_b + dn : "";
+        int is_k32 = (dll[0] == 'k' || dll[0] == 'K') && (!strncmp(dll + 1, "ernel32", 7) || !strncmp(dll + 1, "ERNEL32", 7));
+        for (; t >= 0 && pf_u64(t); t += 8) {
+            unsigned long long e = pf_u64(t);
+            int64_t hn;
+            const char *name;
+            if (e >> 63) continue;
+            hn = pf_off((unsigned)(e & 0x7fffffff));
+            if (hn < 0) continue;
+            name = (const char *)pf_b + hn + 2;
+            if (!is_k32) continue;
+            k32++;
+            if (!pf_floor_ok(name)) { printf("PE_FLOOR FAIL %s imports %s above the floor\n", exe, name); bad++; }
+        }
+    }
+    if (!k32) { printf("PE_FLOOR FAIL %s has no kernel32 imports\n", exe); return 1; }
+    printf("PE_FLOOR exe=%s kernel32=%d %s\n", exe, k32, bad ? "FAIL" : "PASS");
+    return bad != 0;
+}
+
+int main(int argc, char **argv) {
+    unsigned char *f = 0;
+    int64_t n = 0;
+    int i, fails = 0, first = 1;
+    if (argc > 1 && !strcmp(argv[1], "--")) first = 2;
+    if (argc - first < 2) { printf("usage: check-pe-floor FLOOR.tsv EXE...\n"); return 2; }
+    if (sy_read_file(argv[first], &f, &n, 1 << 20) < 0) { printf("PE_FLOOR FAIL cannot read %s\n", argv[first]); return 1; }
+    pf_floor = malloc((size_t)n + 1);
+    memcpy(pf_floor, f, (size_t)n);
+    pf_floor[n] = 0;
+    for (i = first + 1; i < argc; i++) fails += pf_check(argv[i]);
+    return fails ? 1 : 0;
+}

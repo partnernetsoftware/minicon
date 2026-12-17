@@ -1,0 +1,16 @@
+# Windows twin of g04 (T2.3). Rust: sustained_long_output_keeps_control_and_sibling_responsive
+# (reduced: no byte-rate gate; ConPTY output is ~0.4 MB/s, so 200,000 lines, not 2,000,000).
+start --cols 80 --rows 24 -e cmd.exe /d /q /k
+cli new-tab
+rc 0
+cli send-text --target @1 "(for /l %i in (1,1,200000) do @echo FLOODLINE) & echo FLOOD_DONE_%COMSPEC:~0,0%2\r"
+sleep 300
+cli list-tabs
+rc 0
+fast 2000
+cli send-text --target @2 "echo SIBLING_%COMSPEC:~0,0%7\r"
+cli capture-pane --target @2
+poll 5000 SIBLING_7
+fast 2000
+cli capture-pane --target @1
+poll 120000 FLOOD_DONE_2
