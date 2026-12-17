@@ -1,0 +1,7 @@
+# One tab exists after a headless start and reports its geometry.
+start --cols 80 --rows 24 -e /bin/sh
+cli list-tabs
+rc 0
+has "id": "@1"
+has "cols": 80
+has "child_alive": true

@@ -1,0 +1,6 @@
+# Text sent to the active tab reaches the shell and appears in capture-pane.
+start --cols 80 --rows 24 -e /bin/sh
+cli send-text "echo parity-$((40+2))\r"
+rc 0
+cli capture-pane
+poll 5000 parity-42

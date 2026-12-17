@@ -1,0 +1,105 @@
+# rust_file	rust_test	milestone	case	note
+# milestone: first cx milestone that can run the case; harness-app and n/a are out of the cx MiniCon scope.
+# case: cx/tests/parity/cases/<case>.case once ported, "-" while still to port.
+minicon_control	harness_sections_preserve_drafts_and_hide_unselected_controls	harness-app	-	Harness UI surface; host seam only in M6
+minicon_control	harness_orientation_links_do_not_start_login_listener_or_key_creation	harness-app	-	Harness UI surface; host seam only in M6
+minicon_control	h0_harness_destination_preserves_console_and_web_drafts_and_observes_only	harness-app	-	Harness UI surface; host seam only in M6
+minicon_control	killing_a_process_group_also_kills_what_it_forked	M1	-	
+minicon_control	ordinary_console_child_reaches_its_automatic_control_endpoint	M1	-	
+minicon_control	simultaneous_console_children_bind_to_their_own_minicon_instances	M1	-	
+minicon_control	console_child_minicon_command_uses_its_own_control_endpoint	M1	-	
+minicon_control	a_host_whose_program_cannot_be_spawned_dies_and_says_why	M1	-	
+minicon_control	tab_children_do_not_inherit_the_backend_forcing_variable	M1	-	
+minicon_control	child_shortcut_inserts_beneath_the_active_root_or_child	M4	-	
+minicon_control	gui_control_surface_isolated_multitab_black_box	M3	-	
+minicon_control	host_process_rss_stays_within_named_budget	M4	-	reported against the 10 MiB intent, not gated
+minicon_control	composer_send_delivers_paste_then_submit_to_raw_application	M4	-	
+minicon_control	composer_paste_of_a_clipboard_image_inserts_its_temp_file_path	M4	-	
+minicon_control	composer_paste_of_a_clipboard_image_inserts_a_png_temp_path	M4	-	
+minicon_control	scroll_shortcut_pages_minicon_history	M4	-	
+minicon_control	composer_send_reaches_the_child_in_two_reads	M4	-	
+minicon_control	a_new_tab_that_cannot_start_is_a_notice_not_an_exit	M1	-	
+minicon_control	a_headless_start_runs_a_session_and_can_grow_a_window_later	M3	-	
+minicon_control	detaching_the_gui_keeps_the_process_and_its_sessions	M3	-	
+minicon_control	collapsing_the_sidebar_widens_the_terminal_and_expanding_restores_it_exactly	M4	-	
+minicon_control	the_control_endpoint_answers_a_client_that_races_the_window	M3	-	
+minicon_control	a_taken_endpoint_fails_at_startup_instead_of_opening_a_window	M1	-	
+minicon_control	install_cli_links_unlinks_and_refuses_to_clobber_real_files	M5	-	
+minicon_blackbox	native_microsoft_pinyin_preedit_and_commit_reach_the_real_window	M4	-	IME
+minicon_blackbox	dropping_a_session_cancels_an_active_journey_wait	M1	-	
+minicon_blackbox	version_and_help_are_synchronous_and_never_open_a_window	M1	-	
+minicon_blackbox	removed_script_flag_fails_fast_without_opening_a_window	M1	-	
+minicon_blackbox	dash_e_passthrough_retains_final_screen_after_child_exit	M1	-	
+minicon_blackbox	nonexistent_program_via_dash_e_exits_cleanly_instead_of_hanging	M1	-	
+minicon_blackbox	an_unwritable_snapshot_path_does_not_disturb_the_running_session	M1	-	
+minicon_blackbox	controlled_text_and_paste_both_reach_the_pty	M1	s02_send_text_capture	
+minicon_blackbox	cjk_output_from_a_real_child_process_appears_as_actual_characters	M1	-	
+minicon_blackbox	snapshot_reports_exit_code_and_retains_tab_until_explicit_close	M1	s03_exit_retained	
+minicon_blackbox	the_terminal_viewport_never_overlaps_the_host_ui_bands	M4	-	
+minicon_blackbox	typed_input_echoes_back_well_under_one_blink_cycle	M3	g02_wait_text	
+minicon_blackbox	key_command_moves_the_cursor_through_the_real_forward_key_path	M3	-	
+minicon_blackbox	controlled_click_without_drag_does_not_create_a_selection	M3	-	
+minicon_blackbox	controlled_terminal_click_keeps_native_pixels_stable_outside_local_feedback	M3	-	
+minicon_blackbox	native_composer_focus_keeps_editing_keys_local_until_ctrl_o	M4	-	
+minicon_blackbox	controlled_press_drag_release_extends_a_local_selection	M3	-	
+minicon_blackbox	idle_blank_console_does_not_manufacture_scrollback	M1	-	
+minicon_blackbox	controlled_wheel_moves_the_real_scrollback_offset_up_then_down	M3	-	
+minicon_blackbox	repeated_ctrl_wheel_zoom_cycles_survive_without_crashing	M4	-	
+minicon_blackbox	real_tui_less_scrolls_via_character_and_space_keys	M3	-	
+minicon_blackbox	real_tui_less_arrow_keys_and_alt_screen_wheel_scroll	M3	-	
+minicon_blackbox	controlled_screenshot_produces_a_valid_nonempty_png	M3	-	
+minicon_blackbox	an_exited_shell_repaints_its_tab_row	M4	-	
+minicon_blackbox	window_resize_reaches_the_hosted_child_as_new_pty_geometry	M3	-	
+minicon_blackbox	window_resize_delivers_a_console_buffer_size_event_to_the_child	M3	-	
+minicon_blackbox	a_settled_resize_fires_the_one_shot_same_size_nudge	M3	-	
+minicon_blackbox	controlled_resize_changes_the_native_render_surface	M3	-	
+minicon_blackbox	controlled_resize_storm_reports_successful_frames_and_exits_cleanly	M3	-	
+minicon_blackbox	zooming_in_while_the_shell_is_actively_producing_output_survives	M4	-	
+minicon_blackbox	rapid_ctrl_wheel_zoom_burst_against_a_repainting_tui_survives	M4	-	
+minicon_blackbox	offline_cli_preserves_unicode_diagnostics_through_redirected_stderr	M1	-	
+minicon_blackbox	status_reports_the_machine_without_opening_a_window	M1	-	
+minicon_blackbox	status_follows_the_backend_the_machine_will_actually_use	M1	-	
+minicon_blackbox	the_two_snapshots_agree_on_title_and_child_life	M1	s01_list_tabs	
+minicon_blackbox	the_ui_snapshot_keeps_a_fixed_top_level_key_set	M4	-	
+minicon_blackbox	the_history_panel_toggle_reinsets_the_terminal_and_closes_back	M4	-	
+minicon_blackbox	the_notes_scratchpad_edits_renders_and_persists	M4	-	
+minicon_blackbox	the_rename_editor_renders_typed_text_and_the_caret	M4	-	
+minicon_blackbox	clicking_inside_the_tree_rename_editor_keeps_editing	M4	-	
+minicon_blackbox	tree_drag_commits_only_on_release_and_escape_cancels	M4	-	
+minicon_blackbox	zooming_all_the_way_out_keeps_the_terminal_readable	M4	-	
+minicon_mux	mux_list_windows_renders_live_tabs_and_both_target_spellings_hit_one_tab	M1	-	
+minicon_mux	mux_list_panes_renders_pane_geometry_and_active_dead_flags	M1	-	
+minicon_mux	mux_window_verbs_switch_open_and_close_real_tabs	M3	g01_new_and_close_tab	
+minicon_mux	mux_send_keys_reach_the_child_and_capture_pane_returns_its_output	M1	-	
+minicon_mux	mux_bounded_refusals_exit_nonzero_and_leave_the_workspace_untouched	M1	s04_unknown_command	
+minicon_mux	spawned_shell_receives_its_own_control_endpoint_as_minicon_control	M1	-	
+minicon_mux	mux_falls_back_to_minicon_control_env_var_when_the_flag_is_omitted	M1	-	
+minicon_console_agent	a_shell_starts_and_paints_through_the_console_agent	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	typed_input_reaches_the_child_and_its_output_comes_back	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	a_resize_does_not_end_the_session	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	ctrl_c_interrupts_a_running_child_instead_of_being_typed	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	ctrl_c_interrupts_an_idle_prompt_instead_of_being_swallowed	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	a_wide_character_is_not_emitted_twice	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	closing_the_host_takes_the_agent_and_its_child_with_it	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_console_agent	the_agent_argument_is_the_one_both_sides_agree_on	n/a	-	classic console-agent backend is Rust-only rollback; cx uses ConPTY (M2)
+minicon_harness	gateway_worker_runs_its_own_tools_and_refuses_changed_resume_binding	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	gateway_worker_uses_custom_profile_alias_for_tools_and_resume	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	refuses_a_missing_backend_key_before_resolving_the_root	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	names_the_opencode_key_variable_for_the_opencode_backend	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	treats_an_empty_backend_key_as_missing	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	refuses_an_unresolvable_root_with_a_key_present	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	refuses_a_root_that_is_not_a_directory	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	requires_root_to_be_stated_explicitly	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	requires_a_task	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	refuses_an_unknown_backend_by_name	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	refuses_an_unknown_flag	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	deepseek_backend_runs_a_real_bounded_task_and_writes_the_file	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	deepseek_backend_runs_a_real_bounded_task_through_the_exec_tool	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	deepseek_backend_loop_jumps_at_least_once_before_the_stop_phrase	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_harness	opencode_backend_runs_a_real_bounded_task_and_writes_the_file	harness-app	-	moves to minicon-harness (PRD 40); cx port is a separate decision
+minicon_throughput	sustained_long_output_keeps_control_and_sibling_responsive	M1	-	T1.3 flood test
+minicon_load_portability	no_static_import_locks_the_product_out_of_a_supported_windows	M2	-	re-expressed as the cx win-floor-imports gate on the app PE
+minicon_load_portability	every_module_the_loader_needs_is_an_os_component_or_a_recorded_exception	M2	-	re-expressed as the cx win-floor-imports gate on the app PE
+minicon_load_portability	gdiplus_is_still_a_static_import_on_pin_745f52b2	M2	-	re-expressed as the cx win-floor-imports gate on the app PE
+minicon_load_portability_linux	elf_does_not_require_libxkbcommon_x11_at_load_time	M3	-	ELF must not hard-link optional X11 libs (cx: no libX11 at all)
+minicon_startup_abi	pe_entry_observes_the_crt_boolean_return_abi	M3	-	PE entry ABI of the cx-emitted app

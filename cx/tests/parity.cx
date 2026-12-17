@@ -1,0 +1,272 @@
+/* cx/tests/parity.cx: MiniCon parity driver (plan T0.2).
+ *
+ * Runs scripted cases against any MiniCon binary through its public CLI, so the same case
+ * can be checked against the Rust build and, later, the cx build. The contract under test
+ * is the user-facing `minicon cli` surface, not the internal wire format.
+ *
+ * Usage: cx.com cx/tests/parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] CASE...
+ *   --bin   MiniCon binary under test.
+ *   --wrap  Prefix for starting the host (repeatable), e.g. --wrap xvfb-run --wrap -a.
+ *   --dir   Scratch directory (created 0700; on Unix the private control socket lives there,
+ *           on Windows the endpoint is a per-run named pipe).
+ * Prints "PARITY <case> PASS|FAIL <line> <reason>" per case, then
+ * "PARITY failed=N passed=M"; exit 0 iff N == 0.
+ *
+ * Case files are line based (see cx/tests/parity/README.md):
+ *   start ARGS...        start the host: [wrap] BIN --headless --control EP ARGS,
+ *                        then wait up to 15 s until `cli list-tabs` answers
+ *   cli ARGS...          run BIN cli --control EP ARGS; remember exit code and output
+ *   rc N                 last cli exit code is N
+ *   has TEXT             last cli output contains TEXT (rest of line, escapes decoded)
+ *   lacks TEXT           last cli output does not contain TEXT
+ *   poll MS TEXT         re-run the last cli every 100 ms until its output has TEXT
+ *   sleep MS             pause
+ *   stop                 close the host (close-window, then kill its process group)
+ * Arguments split on blanks; "double quotes" group; escapes \r \n \t \e \\ \" \s (space).
+ */
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.time
+
+enum { MAXA = 64, OUTCAP = 1 << 20 };
+
+static char *g_bin, *g_dir = "/tmp/minicon-parity";
+static char *g_wrap[16];
+static int g_nwrap;
+static char g_ep[512];
+static char g_out[OUTCAP];
+static int g_rc = -1;
+static char *g_last[MAXA];
+static int g_nlast;
+static sy_child_t g_host;
+static int g_host_up;
+
+/* Decode escapes of S in place; returns S. */
+static char *unescape(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '\\' && r[1]) {
+            r++;
+            switch (*r) {
+            case 'r': *w++ = '\r'; break;
+            case 'n': *w++ = '\n'; break;
+            case 't': *w++ = '\t'; break;
+            case 'e': *w++ = 27; break;
+            case 's': *w++ = ' '; break;
+            default: *w++ = *r; break;
+            }
+            r++;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = 0;
+    return s;
+}
+
+/* Split LINE in place into at most MAXA-1 arguments; returns the count. */
+static int split(char *line, char **av) {
+    int n = 0;
+    char *p = line;
+    while (*p && n < MAXA - 1) {
+        char *w;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        w = p;
+        av[n++] = w;
+        if (*p == '"') {
+            char *q = ++p;
+            av[n - 1] = w = q;
+            while (*q && !(*q == '"' && q[-1] != '\\')) q++;
+            if (*q) *q++ = 0;
+            p = q;
+        } else {
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p) *p++ = 0;
+        }
+        unescape(w);
+    }
+    av[n] = 0;
+    return n;
+}
+
+static char *dupstr(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *d = malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
+/* Run BIN cli --control EP ARGS; sets g_rc and g_out. */
+static int run_cli(char **args, int n) {
+    char *av[MAXA + 4];
+    sy_spawn_t o;
+    sy_exit_t st;
+    int i, k = 0, cut = 0, r;
+    av[k++] = g_bin; av[k++] = "cli"; av[k++] = "--control"; av[k++] = g_ep;
+    for (i = 0; i < n && k < MAXA + 3; i++) av[k++] = args[i];
+    av[k] = 0;
+    sy_spawn_init(&o);
+    o.argv = av; o.flags = SY_SPAWN_NO_PATH; o.in_fd = SY_STDIO_NULL; o.deadline_ms = 60000;
+    memset(&st, 0, sizeof st);
+    r = sy_proc_run_capture(&o, g_out, OUTCAP, &cut, &st);
+    if (r < 0) { snprintf(g_out, OUTCAP, "spawn failed %d", r); g_rc = -1; return -1; }
+    g_rc = st.exited ? st.code : 128 + st.sig;
+    return 0;
+}
+
+static void remember(char **args, int n) {
+    int i;
+    for (i = 0; i < g_nlast; i++) free(g_last[i]);
+    for (i = 0; i < n && i < MAXA - 1; i++) g_last[i] = dupstr(args[i]);
+    g_nlast = i;
+}
+
+static void stop_host(void) {
+    char *cw[] = {"close-window"};
+    sy_exit_t st;
+    long t0;
+    if (!g_host_up) return;
+    run_cli(cw, 1);
+    t0 = sy_now_ms();
+    while (sy_proc_try_wait(&g_host, &st) == 0 && sy_now_ms() - t0 < 3000) sy_sleep_ms(50);
+    sy_proc_kill(&g_host, 9);
+    sy_proc_wait(&g_host, &st);
+    sy_proc_close(&g_host);
+    g_host_up = 0;
+}
+
+static int start_host(char **args, int n, char *why, int cap) {
+    char *av[MAXA + 24];
+    char *lt[] = {"list-tabs"};
+    sy_spawn_t o;
+    int i, k = 0, r;
+    long t0;
+    char log[640];
+    for (i = 0; i < g_nwrap; i++) av[k++] = g_wrap[i];
+    av[k++] = g_bin; av[k++] = "--headless"; av[k++] = "--control"; av[k++] = g_ep;
+    for (i = 0; i < n && k < MAXA + 20; i++) av[k++] = args[i];
+    av[k] = 0;
+    snprintf(log, sizeof log, "%s/host.log", g_dir);
+    sy_spawn_init(&o);
+    o.argv = av; o.in_fd = SY_STDIO_NULL; o.pgroup = -1;
+    o.out_fd = sy_open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    o.err_fd = o.out_fd;
+    r = sy_proc_spawn(&o, &g_host);
+    if (o.out_fd >= 0) close(o.out_fd);
+    if (r < 0) { snprintf(why, cap, "host spawn failed %d", r); return -1; }
+    g_host_up = 1;
+    t0 = sy_now_ms();
+    for (;;) {
+        run_cli(lt, 1);
+        if (g_rc == 0) return 0;
+        if (sy_now_ms() - t0 > 15000) { snprintf(why, cap, "host not answering (see %s)", log); return -1; }
+        sy_sleep_ms(100);
+    }
+}
+
+/* Rest of LINE after the first word and one blank, escapes decoded. */
+static char *rest(char *line) {
+    char *p = line;
+    while (*p && *p != ' ' && *p != '\t') p++;
+    if (*p) p++;
+    return unescape(p);
+}
+
+static int run_case(const char *path, int *fail_line, char *why, int cap) {
+    FILE *f = fopen(path, "r");
+    char line[4096], copy[4096];
+    char *av[MAXA];
+    int ln = 0, n, ok = 0;
+    if (!f) { snprintf(why, cap, "cannot open"); return -1; }
+    while (fgets(line, sizeof line, f)) {
+        size_t L = strlen(line);
+        while (L && (line[L - 1] == '\n' || line[L - 1] == '\r')) line[--L] = 0;
+        ln++;
+        *fail_line = ln;
+        if (!L || line[0] == '#') continue;
+        memcpy(copy, line, L + 1);
+        n = split(line, av);
+        if (!n) continue;
+        if (!strcmp(av[0], "start")) {
+            if (start_host(av + 1, n - 1, why, cap)) { ok = -1; break; }
+        } else if (!strcmp(av[0], "cli")) {
+            remember(av + 1, n - 1);
+            run_cli(g_last, g_nlast);
+        } else if (!strcmp(av[0], "rc")) {
+            if (n < 2 || g_rc != atoi(av[1])) {
+                snprintf(why, cap, "rc %d want %s: %.200s", g_rc, n < 2 ? "?" : av[1], g_out);
+                ok = -1; break;
+            }
+        } else if (!strcmp(av[0], "has") || !strcmp(av[0], "lacks")) {
+            char *t = rest(copy);
+            int found = strstr(g_out, t) != 0, want = av[0][0] == 'h';
+            if (found != want) {
+                snprintf(why, cap, "%s \"%s\" in: %.300s", want ? "missing" : "unexpected", t, g_out);
+                ok = -1; break;
+            }
+        } else if (!strcmp(av[0], "poll")) {
+            long ms, t0 = sy_now_ms();
+            char *t;
+            if (n < 3) { snprintf(why, cap, "poll needs MS TEXT"); ok = -1; break; }
+            ms = atol(av[1]);
+            t = rest(rest(copy));
+            for (;;) {
+                run_cli(g_last, g_nlast);
+                if (strstr(g_out, t)) break;
+                if (sy_now_ms() - t0 > ms) {
+                    snprintf(why, cap, "poll timeout for \"%s\": %.300s", t, g_out);
+                    ok = -1; break;
+                }
+                sy_sleep_ms(100);
+            }
+            if (ok) break;
+        } else if (!strcmp(av[0], "sleep")) {
+            sy_sleep_ms(n > 1 ? atol(av[1]) : 0);
+        } else if (!strcmp(av[0], "stop")) {
+            stop_host();
+        } else {
+            snprintf(why, cap, "unknown step %s", av[0]);
+            ok = -1; break;
+        }
+    }
+    fclose(f);
+    stop_host();
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    int i, failed = 0, passed = 0;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--bin") && i + 1 < argc) { g_bin = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--dir") && i + 1 < argc) { g_dir = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--wrap") && i + 1 < argc && g_nwrap < 16) { g_wrap[g_nwrap++] = argv[++i]; continue; }
+        break;
+    }
+    if (!g_bin || i >= argc) {
+        fprintf(stderr, "usage: parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] CASE...\n");
+        return 2;
+    }
+    sy_mkdir_all(g_dir, 0700);
+#if defined(_WIN32)
+    snprintf(g_ep, sizeof g_ep, "pipe:\\\\.\\pipe\\minicon-parity-%d", (int)sy_pid());
+#else
+    snprintf(g_ep, sizeof g_ep, "unix:%s/control.sock", g_dir);
+#endif
+    for (; i < argc; i++) {
+        char why[1024];
+        int line = 0;
+        why[0] = 0;
+        if (run_case(argv[i], &line, why, sizeof why) == 0) {
+            printf("PARITY %s PASS\n", argv[i]);
+            passed++;
+        } else {
+            printf("PARITY %s FAIL %d %s\n", argv[i], line, why);
+            failed++;
+        }
+        fflush(stdout);
+    }
+    printf("PARITY failed=%d passed=%d\n", failed, passed);
+    return failed != 0;
+}

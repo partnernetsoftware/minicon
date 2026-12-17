@@ -1,0 +1,3 @@
+CXROOT1
+# P rows resolve in CX_PKGS (a cx-pkgs checkout at the commit in cx.lock.tsv).
+P	sys	std/sys

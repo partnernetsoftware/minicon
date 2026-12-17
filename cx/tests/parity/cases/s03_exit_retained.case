@@ -1,0 +1,5 @@
+# A child that exits keeps its tab and reports its exit code until closed.
+start --cols 80 --rows 24 -e /bin/sh -c "exit 7"
+cli list-tabs
+poll 5000 "child_exit_code": 7
+has "child_alive": false

@@ -1,0 +1,3 @@
+# MiniCon cx build pin: the cx.com release and the cx-pkgs commit it builds against.
+cx	0.5.134
+cx-pkgs	d2069f396e08f480516f68597e4d10c300acbb39

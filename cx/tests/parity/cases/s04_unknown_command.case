@@ -1,0 +1,5 @@
+# An unknown cli verb is refused with exit 2 and names itself.
+start --cols 80 --rows 24 -e /bin/sh
+cli no-such-verb
+rc 2
+has no-such-verb

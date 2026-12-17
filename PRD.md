@@ -222,6 +222,7 @@ flowchart LR
 | Run agent-authored scripts without a Node install | [bx surface](prd/PRD_02_41_bx.md) | per-OS `minicon-bx-<cell>.com`; the 324-check suite passes through the packed win-x86_64 file; Linux/ARM execution is CI's six-runner matrix |
 | Compile to a portable execution format | [bx wasm target](prd/PRD_02_42_bx_wasm_target.md) | standard `.wasm` emitted by bx's encoder and validated/executed by the owned vendored core (`tinyvm`, [absorption](prd/PRD_02_44_bx_tinyvm_absorption.md)); no third-party wasm runtime crate; browser ABI designed; parity gates and `.bxb` retirement owned by [migration](prd/PRD_02_43_bx_wasm_migration.md) |
 | Replace the `tinyvm` engine | [tinyvm absorption](prd/PRD_02_44_bx_tinyvm_absorption.md) | standard wasm executed by the absorbed owned core (validation, budgets, host table, replay, C ABI); `bx` stays the language skin; embeddable core replaces `tinyvm` for iOS/`agenterm`; retirement gated on both downstream cutovers |
+| Rewrite MiniCon in cx (parallel build) | [company-dev-hub plan](https://github.com/partnernetsoftware/company-dev-hub/blob/main/docs/products/minicon-cx-rewrite-plan.md), code in [`cx/`](cx/README.md) | parity driver `cx/tests/parity.cx` runs the same cases against the Rust and cx binaries; Rust stays the shipped product until per-machine parity |
 
 ## Current frontier
 

@@ -1,0 +1,7 @@
+# milestone: M3 (wait-text needs an attached window)
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+cli send-text "echo ready-$((6*7))\r"
+cli wait-text --timeout-ms 5000 ready-42
+rc 0

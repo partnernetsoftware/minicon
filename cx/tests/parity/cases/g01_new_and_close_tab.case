@@ -1,0 +1,14 @@
+# milestone: M3 (needs an attached window)
+# new-tab adds @2 beneath the root; close-tab removes it.
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+cli new-tab
+rc 0
+cli list-tabs
+poll 5000 "id": "@2"
+cli close-tab --target @2
+rc 0
+cli list-tabs
+poll 5000 "tabs"
+lacks "id": "@2"
