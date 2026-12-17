@@ -121,7 +121,13 @@ jobs:
   # The cx MiniCon on Windows (M2): ConPTY tabs (G1) behind a pipe: control endpoint (G3).
   # The Windows cases were recorded against Rust 0.2.26 on a Server 2022 VM (M0).
   cx-windows:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, target: win/x86_64 }
+          - { os: windows-11-arm, target: win/arm64 }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     defaults:
       run:
@@ -145,9 +151,9 @@ jobs:
           git -C "$CX_PKGS" checkout -q FETCH_HEAD
       - name: Build the cx MiniCon and the parity driver
         run: |
-          "$RUNNER_TEMP/cx.exe" -b win/x86_64 cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx.exe"
-          "$RUNNER_TEMP/cx.exe" -b win/x86_64 cx/tests/parity.cx -o "$RUNNER_TEMP/parity.exe"
-          "$RUNNER_TEMP/cx.exe" -b win/x86_64 cx/tests/check-config.cx -o "$RUNNER_TEMP/check-config.exe"
+          "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx.exe"
+          "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/tests/parity.cx -o "$RUNNER_TEMP/parity.exe"
+          "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/tests/check-config.cx -o "$RUNNER_TEMP/check-config.exe"
       - name: Preference-file test (APPDATA path, Rust oracle)
         run: '"$RUNNER_TEMP/check-config.exe"'
       - name: Windows parity cases against the cx build

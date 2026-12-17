@@ -1,0 +1,18 @@
+# Windows twin of s20 (T2.4). Rust: killing_a_process_group_also_kills_what_it_forked;
+# process_containment puts each tab's tree in a Job object. Closing tab @1 must stop the
+# ping that its cmd started in the background with start /b.
+# %COMSPEC:~0,0% expands to nothing, so only output lines hold the markers.
+start --cols 200 --rows 24 -e cmd.exe /d /q /k
+cli send-text "start /b ping -n 300 127.0.0.9 >nul\r"
+rc 0
+cli send-text "tasklist /nh /fi \"imagename eq ping.exe\" | find /i \"ping\" >nul && echo PING_UP_%COMSPEC:~0,0%5\r"
+cli capture-pane
+poll 8000 PING_UP_5
+cli new-tab
+rc 0
+cli close-tab --target @1
+rc 0
+cli send-text --target @2 "ping -n 2 127.0.0.1 >nul & (tasklist /nh /fi \"imagename eq ping.exe\" | find /i \"ping\" >nul && echo FORKED_ALIVE_%COMSPEC:~0,0%11 || echo FORKED_GONE_%COMSPEC:~0,0%7)\r"
+cli capture-pane --target @2
+poll 10000 FORKED_GONE_7
+lacks FORKED_ALIVE_11
