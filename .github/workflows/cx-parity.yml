@@ -1,8 +1,8 @@
 name: cx-parity
 
-# MiniCon cx rewrite (cx/): build the parity driver and the VT replay on six cells
-# with the pinned cx.com, run the ported cases against the released Rust MiniCon on
-# Linux, and replay the VT trace corpus through pkgs/vt.
+# MiniCon cx rewrite (cx/): build the parity driver, the VT replay and the cx MiniCon
+# on six cells with the pinned cx.com; run the ported cases and the VT corpus against
+# both the released Rust MiniCon and the cx build on Linux.
 on:
   workflow_dispatch:
   push:
@@ -38,6 +38,7 @@ jobs:
           for t in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/parity.cx -o "$RUNNER_TEMP/parity-${t/\//-}"
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/vt-replay.cx -o "$RUNNER_TEMP/vt-replay-${t/\//-}"
+            "$RUNNER_TEMP/cx.com" -b "$t" cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx-${t/\//-}"
           done
       - name: VT trace corpus through pkgs/vt (cx build, T1.1)
         run: '"$RUNNER_TEMP/cx.com" cx/tests/vt-replay.cx -- cx/tests/vt'
@@ -56,3 +57,13 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
             --bin "$RUNNER_TEMP/minicon-0.2.26-linux-x86_64/minicon" \
             --wrap xvfb-run --wrap -a --dir "$RUNNER_TEMP/parity-vt" --vt cx/tests/vt
+      - name: Parity cases against the cx build (M1, no display)
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
+            --dir "$RUNNER_TEMP/parity-cx" cx/tests/parity/cases/*.case
+      - name: VT trace corpus against the cx build
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
+            --dir "$RUNNER_TEMP/parity-cx-vt" --cx --vt cx/tests/vt

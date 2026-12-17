@@ -1,0 +1,71 @@
+/* cx/src/client.cx: `minicon cli` and `minicon mux` (plan T1.7): send the arguments to the
+ * host named by --control or MINICON_CONTROL, print its reply, exit with its code. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use mc.buf
+#pragma cx use mc.wire
+
+/* FAMILY is "cli" or "mux"; ARGV the arguments after it. */
+int mc_client_run(const char *family, int argc, char **argv) {
+    static char *req[MC_WIRE_MAX_ARGS + 1];
+    const char *control = 0, *tab_id = sy_env_or("MINICON_TAB_ID", 0);
+    mc_buf b = {0}, in = {0};
+    char tmp[16384];
+    int i, n = 0, fd, rc;
+    long outn, errn, at;
+    req[n++] = (char *)family;
+    for (i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--control") && i + 1 < argc) { control = argv[++i]; continue; }
+        if (n >= MC_WIRE_MAX_ARGS) { fprintf(stderr, "minicon %s: too many arguments\n", family); return 2; }
+        if (!strcmp(argv[i], "self") && n > 1 && !strcmp(req[n - 1], "--target")) {
+            if (!tab_id) { fprintf(stderr, "minicon %s: --target self needs MINICON_TAB_ID (run it inside a MiniCon tab)\n", family); return 2; }
+            req[n++] = (char *)tab_id;
+            continue;
+        }
+        req[n++] = argv[i];
+    }
+    if (!control) control = sy_env_or("MINICON_CONTROL", 0);
+    if (!control || !*control) {
+        fprintf(stderr, "minicon %s: --control is required unless MINICON_CONTROL is set\n", family);
+        return 2;
+    }
+    if (strncmp(control, "unix:", 5) || !control[5]) {
+        fprintf(stderr, "minicon %s: control endpoint %s: this build reaches unix:PATH endpoints only\n", family, control);
+        return 2;
+    }
+    fd = sy_unix_connect(control + 5, 5000);
+    if (fd < 0) {
+        fprintf(stderr, "minicon %s: cannot reach control endpoint %s: %s\n", family, control, strerror(-fd));
+        return 1;
+    }
+    mc_wire_request(&b, n, req);
+    if (b.oom || sy_write_all(fd, b.p, b.n) < 0) {
+        fprintf(stderr, "minicon %s: cannot send to %s\n", family, control);
+        sy_close(fd);
+        return 1;
+    }
+    for (;;) {
+        long k = sy_read(fd, tmp, sizeof tmp);
+        if (k <= 0) break;
+        mc_buf_put(&in, tmp, k);
+    }
+    sy_close(fd);
+    mc_buf_free(&b);
+    if (!in.p || sscanf(in.p, "%d %ld %ld", &rc, &outn, &errn) != 3 || !strchr(in.p, '\n')) {
+        fprintf(stderr, "minicon %s: the host at %s closed the connection without a reply\n", family, control);
+        mc_buf_free(&in);
+        return 1;
+    }
+    at = (long)(strchr(in.p, '\n') - in.p) + 1;
+    if (outn < 0 || errn < 0 || at + outn + errn > in.n) {
+        fprintf(stderr, "minicon %s: truncated reply from %s\n", family, control);
+        mc_buf_free(&in);
+        return 1;
+    }
+    if (outn) { fwrite(in.p + at, 1, (size_t)outn, stdout); fflush(stdout); }
+    if (errn) { fwrite(in.p + at + outn, 1, (size_t)errn, stderr); fflush(stderr); }
+    mc_buf_free(&in);
+    return rc;
+}

@@ -1,0 +1,104 @@
+/* cx/minicon.cx: MiniCon built with cx (milestone M1: headless core, Linux and macOS).
+ *
+ * Build: cx.com -b lnx/x86_64 cx/minicon.cx -o minicon-cx   (CX_PKGS = cx-pkgs at cx.lock.tsv)
+ * The command line follows Rust MiniCon 0.2.26; what this build does not have yet says so. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use mc.host
+#pragma cx use mc.client
+
+#define MC_VERSION "0.0.1-cx.m1"
+
+static const char *mc_usage =
+    "Usage: minicon [--no-activate] [--headless] [--working-dir DIR]\n"
+    "               [--cols N] [--rows N]\n"
+    "               [--control ENDPOINT] [--emit-snapshot PATH]\n"
+    "               [-e PROGRAM [ARGS...]]\n"
+    "       minicon --version\n"
+    "       minicon --status\n"
+    "       minicon --help\n"
+    "       minicon cli [--control ENDPOINT] COMMAND [ARGS...]\n"
+    "       minicon mux [--control ENDPOINT] COMMAND [ARGS...]\n"
+    "\n"
+    "MiniCon built with cx, milestone M1: a headless console host. Sessions and the\n"
+    "control endpoint run; there is no window yet (plan M3), so every session runs\n"
+    "as with --headless and attach-gui changes nothing.\n";
+
+static const char *mc_help_more =
+    "\n"
+    "Control endpoint and CLI (TAB is a stable @ID; omitted target means active tab):\n"
+    "  --control is required outside a Console child unless MINICON_CONTROL is set.\n"
+    "  ENDPOINT is unix:PATH in this build.\n"
+    "  minicon cli --control unix:$TMPDIR/minicon-test/control.sock list-tabs\n"
+    "  ... list-tabs | close-window | detach-gui | attach-gui\n"
+    "  ... new-tab [--parent TAB]\n"
+    "  ... select-tab --target TAB | close-tab --target TAB\n"
+    "  ... capture-pane [--target TAB] [--max-bytes N] [--output PATH]\n"
+    "  ... send-text [--target TAB] TEXT|--file PATH\n"
+    "  ... send-paste [--target TAB] TEXT|--file PATH\n"
+    "  ... send-keys [--target TAB] KEY...\n"
+    "  ... wait-text [--target TAB] [--timeout-ms N] TEXT\n"
+    "  ... wait-tab-exit --target TAB [--timeout-ms N]\n"
+    "  minicon mux ... list-windows [-F FMT] | list-panes [-F FMT]\n"
+    "              | send-keys -t WINDOW [-l] KEY... | capture-pane -t WINDOW -p\n"
+    "              | kill-window -t WINDOW\n"
+    "\n"
+    "Keys use names such as Enter, Escape, Tab, Up, F1 or modifiers such as Ctrl+C.\n"
+    "\n"
+    "  -e, --command  Run PROGRAM instead of the default shell. Everything after\n"
+    "                 -e is passed through verbatim, so it must come last.\n"
+    "\n"
+    "  --emit-snapshot PATH\n"
+    "                 Write a JSON snapshot of screen text/cursor to PATH after\n"
+    "                 output (atomic write, at most every 100 ms). A path that\n"
+    "                 cannot be written does not stop the session.\n";
+
+static int mc_num_arg(const char *flag, const char *v, int *out) {
+    char *end;
+    long n = strtol(v, &end, 10);
+    if (*end || n < 1 || n > 4096) { fprintf(stderr, "error: %s needs a number from 1 to 4096, got '%s'\n", flag, v); return -1; }
+    *out = (int)n;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    static char self[4096];
+    static char *shell_argv[2];
+    const char *control = 0, *cwd = 0, *snapshot = 0;
+    char **prog = 0;
+    int i, rows = 24, cols = 80;
+    if (argc > 1 && (!strcmp(argv[1], "cli") || !strcmp(argv[1], "mux")))
+        return mc_client_run(argv[1], argc - 2, argv + 2);
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--version")) { printf("minicon %s\n", MC_VERSION); return 0; }
+        if (!strcmp(a, "--help") || !strcmp(a, "-h")) { fputs(mc_usage, stdout); fputs(mc_help_more, stdout); return 0; }
+        if (!strcmp(a, "--status")) {
+            printf("minicon %s\n\n  pty backend    unix-pty\n  font           none: no window backend in this build (plan M3)\n"
+                   "  diagnostics    stderr\n\n", MC_VERSION);
+            return 0;
+        }
+        if (!strcmp(a, "--no-activate") || !strcmp(a, "--headless")) continue;
+        if (!strcmp(a, "-e") || !strcmp(a, "--command")) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: %s needs a PROGRAM\n", a); return 2; }
+            prog = argv + i + 1;
+            break;
+        }
+        if (i + 1 < argc && (!strcmp(a, "--control") || !strcmp(a, "--working-dir") || !strcmp(a, "--emit-snapshot") ||
+                             !strcmp(a, "--cols") || !strcmp(a, "--rows"))) {
+            const char *v = argv[++i];
+            if (!strcmp(a, "--control")) control = v;
+            else if (!strcmp(a, "--working-dir")) cwd = v;
+            else if (!strcmp(a, "--emit-snapshot")) snapshot = v;
+            else if (mc_num_arg(a, v, !strcmp(a, "--cols") ? &cols : &rows) < 0) return 2;
+            continue;
+        }
+        fprintf(stderr, "error: unknown argument '%s'\n\n%s", a, mc_usage);
+        return 2;
+    }
+    shell_argv[0] = (char *)sy_env_or("SHELL", "/bin/sh");
+    if (!shell_argv[0][0]) shell_argv[0] = "/bin/sh";
+    shell_argv[1] = 0;
+    if (sy_self_path(self, (int)sizeof self) < 0) self[0] = 0;
+    return mc_host_run(control, prog ? prog : shell_argv, shell_argv, cwd, rows, cols, snapshot, self[0] ? self : 0);
+}

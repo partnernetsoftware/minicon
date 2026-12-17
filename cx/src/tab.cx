@@ -1,0 +1,204 @@
+/* cx/src/tab.cx: one terminal tab of the MiniCon cx build (plan T1.2).
+ *
+ * A tab owns a pty master, the child running on its slave (own session and process group),
+ * and the pkgs/vt screen fed from the master. The tab outlives its child: after the child
+ * exits the screen and the exit status stay until the tab is closed. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+#pragma cx use vt.screen
+#pragma cx use mc.buf
+
+enum { MC_TAB_SCROLLBACK = 10000, MC_TAB_READ = 65536 };
+
+typedef struct {
+    int used;
+    int id;               /* the stable @ID number */
+    int parent;           /* parent @ID number, 0 none */
+    char name[64];        /* basename of the program */
+    int master;           /* pty master, -1 once closed */
+    sy_child_t child;
+    int alive;            /* child not yet reaped */
+    int exit_known, exit_code, exit_sig;
+    vt_screen *scr;
+    mc_buf out;           /* bytes waiting to be written to the master */
+    long fed;             /* bytes fed to the screen so far */
+} mc_tab;
+
+static void mc_tab_basename(const char *path, char *dst, int cap) {
+    const char *b = path, *p;
+    for (p = path; *p; p++) if (*p == '/') b = p + 1;
+    snprintf(dst, (size_t)cap, "%s", *b ? b : path);
+}
+
+/* Start ARGV on a new pty of ROWS x COLS in CWD (0: ours). 0, or -errno with a one-line reason
+   in ERR. The child sees MINICON_TAB_ID=@ID next to the caller's environment. */
+int mc_tab_start(mc_tab *t, int id, int parent, char **argv, const char *cwd, int rows, int cols,
+                 char *err, int errcap) {
+    char slave_name[128], idtxt[32];
+    int slave, r;
+    sy_spawn_t o;
+    memset(t, 0, sizeof *t);
+    t->master = -1;
+    t->id = id; t->parent = parent;
+    mc_tab_basename(argv[0], t->name, (int)sizeof t->name);
+    r = sy_pty_open(&t->master, slave_name, (int)sizeof slave_name);
+    if (r < 0) { snprintf(err, (size_t)errcap, "pty open failed: %s", strerror(-r)); t->master = -1; return r; }
+    /* G23: std cannot open the slave with O_NOCTTY yet. The open only takes a controlling
+       terminal when the host is a session leader without one; the host never calls setsid. */
+    slave = sy_open(slave_name, O_RDWR, 0);
+    if (slave < 0) {
+        snprintf(err, (size_t)errcap, "pty slave open failed: %s", strerror(-slave));
+        sy_close(t->master); t->master = -1;
+        return slave;
+    }
+    sy_pty_resize(t->master, rows, cols);
+    snprintf(idtxt, sizeof idtxt, "@%d", id);
+    sy_setenv("MINICON_TAB_ID", idtxt, 1);
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.cwd = cwd;
+    o.flags = SY_SPAWN_PTY;
+    o.pty_fd = slave;
+    r = sy_proc_spawn(&o, &t->child);
+    sy_close(slave);
+    if (r < 0) {
+        if (r == -ENOENT)
+            snprintf(err, (size_t)errcap, "%s: PTY spawn failed (pty_spawn_failed): PTY executable not found on PATH: %s",
+                     argv[0], argv[0]);
+        else
+            snprintf(err, (size_t)errcap, "%s: PTY spawn failed (pty_spawn_failed): %s", argv[0], strerror(-r));
+        sy_close(t->master); t->master = -1;
+        return r;
+    }
+    sy_fd_nonblock(t->master, 1);
+    sy_fd_cloexec(t->master, 1);
+    t->scr = vt_screen_new(rows, cols, MC_TAB_SCROLLBACK);
+    if (!t->scr) {
+        snprintf(err, (size_t)errcap, "out of memory for a %dx%d screen", rows, cols);
+        sy_proc_kill(&t->child, 9); sy_proc_wait(&t->child, 0); sy_proc_close(&t->child);
+        sy_close(t->master); t->master = -1;
+        return -ENOMEM;
+    }
+    t->alive = 1;
+    t->used = 1;
+    return 0;
+}
+
+/* Queue N bytes for the child. */
+void mc_tab_send(mc_tab *t, const void *p, long n) {
+    if (t->master >= 0) mc_buf_put(&t->out, p, n);
+}
+
+/* Write what is queued without blocking. */
+void mc_tab_flush(mc_tab *t) {
+    while (t->out.n > 0 && t->master >= 0) {
+        long k = sy_write(t->master, t->out.p, t->out.n);
+        if (k <= 0) return;
+        mc_buf_consume(&t->out, k);
+    }
+}
+
+/* Read at most one chunk from the master into the screen and queue the screen's replies
+   (cursor reports and the like). Bytes read, 0 when nothing was ready, -1 at end of output. */
+long mc_tab_pump(mc_tab *t) {
+    static char mc_tab_rbuf[MC_TAB_READ];
+    char reply[512];
+    long k, r;
+    if (t->master < 0) return -1;
+    k = sy_read_once(t->master, mc_tab_rbuf, sizeof mc_tab_rbuf);
+    if (k == -EAGAIN || k == -EINTR) return 0;
+    if (k <= 0) return -1;   /* EOF or EIO: the slave side is gone */
+    vt_screen_feed(t->scr, mc_tab_rbuf, k);
+    t->fed += k;
+    while ((r = vt_screen_take_reply(t->scr, reply, sizeof reply)) > 0) mc_tab_send(t, reply, r);
+    return k;
+}
+
+/* Reap the child if it has exited. 1 when it was reaped now. */
+int mc_tab_reap(mc_tab *t) {
+    sy_exit_t st;
+    if (!t->alive) return 0;
+    if (sy_proc_try_wait(&t->child, &st) != 1) return 0;
+    t->alive = 0;
+    t->exit_known = 1;
+    t->exit_code = st.exited ? st.code : -1;
+    t->exit_sig = st.exited ? 0 : st.sig;
+    sy_proc_close(&t->child);
+    return 1;
+}
+
+void mc_tab_resize(mc_tab *t, int rows, int cols) {
+    if (rows < 1 || cols < 1) return;
+    vt_screen_resize(t->scr, rows, cols);
+    if (t->master >= 0) sy_pty_resize(t->master, rows, cols);
+}
+
+/* Hang up the child's terminal, stop the child and release everything. */
+void mc_tab_close(mc_tab *t) {
+    if (!t->used) return;
+    if (t->alive) {
+        sy_proc_kill(&t->child, 1);   /* SIGHUP to the child's group */
+        if (t->master >= 0) { sy_close(t->master); t->master = -1; }
+        sy_sleep_ms(20);
+        if (!mc_tab_reap(t)) {
+            sy_proc_kill(&t->child, 9);
+            sy_proc_wait(&t->child, 0);
+            sy_proc_close(&t->child);
+            t->alive = 0;
+        }
+    }
+    if (t->master >= 0) sy_close(t->master);
+    if (t->scr) vt_screen_free(t->scr);
+    mc_buf_free(&t->out);
+    memset(t, 0, sizeof *t);
+    t->master = -1;
+}
+
+/* Title: the program's OSC title when it set one, else the program's name. */
+void mc_tab_title(mc_tab *t, mc_buf *b) {
+    long n = 0;
+    const char *s = vt_screen_title(t->scr, &n);
+    if (s && n > 0) mc_buf_put(b, s, n); else mc_buf_str(b, t->name);
+}
+
+/* Append CP as UTF-8. */
+static void mc_tab_utf8(mc_buf *b, unsigned cp) {
+    char o[4];
+    if (cp < 0x80) { o[0] = (char)cp; mc_buf_put(b, o, 1); }
+    else if (cp < 0x800) { o[0] = (char)(0xC0 | cp >> 6); o[1] = (char)(0x80 | (cp & 63)); mc_buf_put(b, o, 2); }
+    else if (cp < 0x10000) {
+        o[0] = (char)(0xE0 | cp >> 12); o[1] = (char)(0x80 | (cp >> 6 & 63)); o[2] = (char)(0x80 | (cp & 63));
+        mc_buf_put(b, o, 3);
+    } else {
+        o[0] = (char)(0xF0 | cp >> 18); o[1] = (char)(0x80 | (cp >> 12 & 63));
+        o[2] = (char)(0x80 | (cp >> 6 & 63)); o[3] = (char)(0x80 | (cp & 63));
+        mc_buf_put(b, o, 4);
+    }
+}
+
+/* Row ROW of the visible screen as text: cells never written are cut from the end, written
+   spaces stay (the `capture-pane` contract of Rust MiniCon 0.2.26). */
+void mc_tab_row(mc_tab *t, int row, mc_buf *b) {
+    int c, cols = vt_screen_cols(t->scr);
+    long start = b->n, keep = b->n;
+    for (c = 0; c < cols; c++) {
+        const vt_cell *x = vt_screen_cell(t->scr, row, c);
+        if (!x || x->width == 0) continue;
+        mc_tab_utf8(b, x->cp ? x->cp : ' ');
+        if (x->cp2) mc_tab_utf8(b, x->cp2);
+        if (x->cp) keep = b->n;
+    }
+    if (b->n > keep) { b->n = keep; if (b->p) b->p[b->n] = 0; }
+    (void)start;
+}
+
+/* Every visible row, each followed by a newline. */
+void mc_tab_capture(mc_tab *t, mc_buf *b) {
+    int r, rows = vt_screen_rows(t->scr);
+    for (r = 0; r < rows; r++) { mc_tab_row(t, r, b); mc_buf_ch(b, '\n'); }
+}

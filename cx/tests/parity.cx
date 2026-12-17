@@ -5,10 +5,13 @@
  * is the user-facing `minicon cli` surface, not the internal wire format.
  *
  * Usage: cx.com cx/tests/parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] CASE...
- *        cx.com cx/tests/parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] --vt DIR [--record]
- *   --vt    Replay every trace in DIR/traces.tsv (DIR/traces/NAME.raw written by `cat` as the
- *           tab's only program) and compare capture-pane with DIR/expected/NAME.txt.
+ *        cx.com cx/tests/parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] --vt DIR [--record | --cx]
+ *   --vt    Replay every trace in DIR/traces.tsv (DIR/traces/NAME.raw written by `cat`, after
+ *           `stty -echo`, as the tab's only program) and compare capture-pane with
+ *           DIR/expected/NAME.txt.
  *   --record  Write DIR/expected/NAME.txt instead of comparing (do this with the Rust build).
+ *   --cx    The binary is the cx build: traces in DIR/cx-deviations.tsv compare with
+ *           DIR/expected-cx/, traces in DIR/known-gaps.tsv print KNOWN when they differ.
  *   --bin   MiniCon binary under test.
  *   --wrap  Prefix for starting the host (repeatable), e.g. --wrap xvfb-run --wrap -a.
  *   --dir   Scratch directory (created 0700; on Unix the private control socket lives there,
@@ -323,18 +326,39 @@ static char *slurp(const char *path, long *len) {
 }
 
 /* Replay one trace; 0 pass, -1 fail with WHY. */
+/* 1 when NAME is the first field of a non-comment row of DIR/FILE. */
+static int vt_listed(const char *dir, const char *file, const char *name) {
+    char path[1024], line[1024];
+    size_t n = strlen(name);
+    int hit = 0;
+    FILE *f;
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    f = fopen(path, "r");
+    if (!f) return 0;
+    while (!hit && fgets(line, sizeof line, f))
+        if (line[0] != '#' && !strncmp(line, name, n) && (line[n] == '\t' || line[n] == '\n')) hit = 1;
+    fclose(f);
+    return hit;
+}
+
+static int g_vt_cx;   /* --cx: the binary is the cx build (expected-cx/ and known-gaps.tsv apply) */
+
 static int vt_one(const char *dir, const char *name, const char *cols, const char *rows,
                   int record, char *why, int cap) {
     char raw[1024], exp[1024];
-    char *st[8], *lt[] = {"list-tabs"}, *cp[] = {"capture-pane"};
+    char *st[12], *lt[] = {"list-tabs"}, *cp[] = {"capture-pane"};
     long t0, n = 0;
     int ok = 0;
     snprintf(raw, sizeof raw, "%s/traces/%s.raw", dir, name);
-    snprintf(exp, sizeof exp, "%s/expected/%s.txt", dir, name);
+    snprintf(exp, sizeof exp, "%s/%s/%s.txt", dir,
+             g_vt_cx && !record && vt_listed(dir, "cx-deviations.tsv", name) ? "expected-cx" : "expected", name);
     st[0] = "--cols"; st[1] = (char *)cols; st[2] = "--rows"; st[3] = (char *)rows;
-    /* Unix only for now: Windows replay needs a byte-exact `cat` (W cases, plan T0.2). */
-    st[4] = "-e"; st[5] = "/bin/cat"; st[6] = raw; st[7] = 0;
-    if (start_host(st, 7, why, cap)) { stop_host(); return -1; }
+    /* Unix only for now: Windows replay needs a byte-exact `cat` (W cases, plan T0.2).
+       Echo is off: a trace that queries the terminal (DSR, DA) gets the replies on the tty,
+       and with echo on they show up or not depending on whether cat is still running. */
+    st[4] = "-e"; st[5] = "/bin/sh"; st[6] = "-c"; st[7] = "stty -echo; exec cat \"$1\"";
+    st[8] = "sh"; st[9] = raw; st[10] = 0;
+    if (start_host(st, 10, why, cap)) { stop_host(); return -1; }
     t0 = sy_now_ms();
     for (;;) {
         run_cli(lt, 1);
@@ -369,7 +393,7 @@ static int vt_one(const char *dir, const char *name, const char *cols, const cha
 static int vt_run(const char *dir, int record) {
     char man[1024], line[1024];
     FILE *f;
-    int failed = 0, passed = 0;
+    int failed = 0, passed = 0, known = 0;
     snprintf(man, sizeof man, "%s/traces.tsv", dir);
     if (record) { char e[1024]; snprintf(e, sizeof e, "%s/expected", dir); sy_mkdir_all(e, 0755); }
     f = fopen(man, "r");
@@ -379,10 +403,18 @@ static int vt_run(const char *dir, int record) {
         if (line[0] == '#' || line[0] == '\n') continue;
         name = strtok(line, "\t\n"); cols = strtok(0, "\t\n"); rows = strtok(0, "\t\n");
         if (!name || !cols || !rows) continue;
+        int gap = g_vt_cx && !record && vt_listed(dir, "known-gaps.tsv", name), r;
         why[0] = 0;
-        if (vt_one(dir, name, cols, rows, record, why, sizeof why) == 0) {
+        r = vt_one(dir, name, cols, rows, record, why, sizeof why);
+        if (r == 0 && gap) {
+            printf("VT %s FIXED: remove it from known-gaps.tsv\n", name);
+            failed++;
+        } else if (r == 0) {
             printf("VT %s %s\n", name, record ? "RECORDED" : "PASS");
             passed++;
+        } else if (gap && strncmp(why, "differs", 7) == 0) {
+            printf("VT %s KNOWN %s\n", name, why);
+            known++;
         } else {
             printf("VT %s FAIL %s\n", name, why);
             failed++;
@@ -390,7 +422,8 @@ static int vt_run(const char *dir, int record) {
         fflush(stdout);
     }
     fclose(f);
-    printf("VT failed=%d passed=%d\n", failed, passed);
+    if (known) printf("VT failed=%d passed=%d known=%d\n", failed, passed, known);
+    else printf("VT failed=%d passed=%d\n", failed, passed);
     return failed != 0;
 }
 
@@ -404,6 +437,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--wrap") && i + 1 < argc && g_nwrap < 16) { g_wrap[g_nwrap++] = argv[++i]; continue; }
         if (!strcmp(argv[i], "--vt") && i + 1 < argc) { vt = argv[++i]; continue; }
         if (!strcmp(argv[i], "--record")) { record = 1; continue; }
+        if (!strcmp(argv[i], "--cx")) { g_vt_cx = 1; continue; }
         break;
     }
     if (g_bin && vt) {

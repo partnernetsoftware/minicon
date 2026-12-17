@@ -23,3 +23,9 @@ win-x86_64	ws_idle_window	19992576	B	3	WorkingSet64 median; private bytes median
 win-x86_64	ws_after_flood_180s	34779136	B	3	window runs; headless median 35786752; private about 20-21.5 MB
 win-x86_64	flood_drained_180s	77040404	B	3	window runs (76691892, 77040404, 77745940); headless 74532516, 65845172, 73027748; about 0.41 MB/s
 win-x86_64	resize_20_steps	1838	ms	3	window runs (1838, 1864, 1832); headless median 2125; includes one cli process spawn per call
+# cx build, M1 headless (minicon.cx, cx 0.5.135 + cx-pkgs a3adeab), same host and method, no
+# xvfb (no window backend yet). Scrollback is 10000 rows of pkgs/vt cells, which is most of the
+# after-flood RSS.
+lnx-x86_64-cx	rss_idle_detached	716	KiB	1	one tab, 3 s after start
+lnx-x86_64-cx	rss_after_flood	40924	KiB	1	after three 100 MB floods, 2 s settle (also VmHWM)
+lnx-x86_64-cx	flood_100mb	7561	ms	3	median of 7427, 7561, 7670

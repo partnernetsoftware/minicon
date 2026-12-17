@@ -18,6 +18,7 @@ Rules for this directory:
 
 | Path | What |
 | --- | --- |
+| `minicon.cx`, `src/*.cx` | the cx MiniCon. M1 so far: headless host (`src/host.cx`: poll loop, unix-socket control endpoint, cli and mux verbs), tabs on a pty with a pkgs/vt screen (`src/tab.cx`), the `cli`/`mux` client (`src/client.cx`), the internal control wire (`src/wire.cx`) |
 | `cx.lock.tsv` | cx.com version + cx-pkgs commit |
 | `cxroot.tsv` | module roots (`P` rows resolve in `CX_PKGS`) |
 | `tests/parity.cx` | parity driver: runs case scripts against any MiniCon binary through `minicon cli` |
@@ -43,6 +44,20 @@ cx.com cx/tests/parity.cx -- --bin <minicon binary> \
 VT corpus: add `--vt cx/tests/vt` (and `--record` to rewrite `expected/` from a
 build; record only from the Rust build). Each trace is the tab's only program
 (`/bin/cat` of the raw file) and its final screen is compared byte for byte.
+
+Build and test the cx MiniCon (no display needed):
+
+```sh
+cx.com -b lnx/x86_64 cx/minicon.cx -o /tmp/minicon-cx
+cx.com cx/tests/parity.cx -- --bin /tmp/minicon-cx --dir /tmp/p cx/tests/parity/cases/*.case
+cx.com cx/tests/parity.cx -- --bin /tmp/minicon-cx --dir /tmp/pv --cx --vt cx/tests/vt
+```
+
+`--cx` compares the traces in `cx-deviations.tsv` with `expected-cx/` and reports `known-gaps.tsv`
+traces as KNOWN. The M1 build has no window: `attach-gui` answers `"attached": false` and
+`new-tab` works without it; window verbs (`screenshot-pane`, `send-ui-*`, ...) refuse.
+Known gap G23: std cannot open a pty slave with `O_NOCTTY`, so do not start the host as a session
+leader (`setsid minicon ...`): the first tab's terminal would become the host's.
 
 cx build of the screen model: `cx.com cx/tests/vt-replay.cx -- cx/tests/vt [NAME...]`.
 

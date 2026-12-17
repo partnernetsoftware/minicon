@@ -4,3 +4,5 @@ P	sys	std/sys
 P	mem	std/mem
 P	vt	pkgs/vt
 P	textx	pkgs/textx
+P	text	std/text
+R	mc	src

@@ -1,0 +1,696 @@
+/* cx/src/host.cx: the headless MiniCon host (plan T1.3 event loop, T1.4 control endpoint).
+ *
+ * One thread. Each turn polls the control socket, every client connection and every tab's pty
+ * master, pumps at most one chunk per tab (a flooding tab cannot starve the others or the
+ * control socket), reaps exited children, answers finished requests and times out waits. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.sig
+#pragma cx use sys.time
+#pragma cx use sys.proc
+#pragma cx use text.fmt
+#pragma cx use vt.screen
+#pragma cx use mc.buf
+#pragma cx use mc.wire
+#pragma cx use mc.tab
+
+enum { MC_MAX_TABS = 64, MC_MAX_CONNS = 64, MC_WAIT_DEFAULT_MS = 10000 };
+
+typedef struct {
+    int fd;
+    mc_buf in;
+    int waiting;          /* 1 wait-text, 2 wait-tab-exit */
+    int wait_tab;         /* @ID number */
+    char *wait_text;
+    long deadline;
+} mc_conn;
+
+typedef struct {
+    mc_tab tabs[MC_MAX_TABS];
+    int ntabs;            /* slots in use, in creation order */
+    int active;           /* @ID number of the active tab, 0 none */
+    int next_id;
+    mc_conn conns[MC_MAX_CONNS];
+    int listen_fd;
+    char sock_path[256];
+    char endpoint[300];
+    char **shell_argv;
+    const char *cwd;
+    int rows, cols;
+    const char *snapshot;
+    long snapshot_due, snapshot_fed;
+    int closing;
+} mc_host;
+
+static mc_host mc_h;
+
+/* ---- tabs ---- */
+
+static mc_tab *mc_host_tab(int id) {
+    int i;
+    for (i = 0; i < mc_h.ntabs; i++) if (mc_h.tabs[i].used && mc_h.tabs[i].id == id) return &mc_h.tabs[i];
+    return 0;
+}
+
+static int mc_host_index_of(int id) {
+    int i;
+    for (i = 0; i < mc_h.ntabs; i++) if (mc_h.tabs[i].id == id) return i;
+    return -1;
+}
+
+static int mc_host_new_tab(int parent, char **argv, char *err, int errcap) {
+    int r;
+    mc_tab *t;
+    if (mc_h.ntabs >= MC_MAX_TABS) { snprintf(err, (size_t)errcap, "too many tabs (%d)", MC_MAX_TABS); return -1; }
+    t = &mc_h.tabs[mc_h.ntabs];
+    r = mc_tab_start(t, mc_h.next_id, parent, argv, mc_h.cwd, mc_h.rows, mc_h.cols, err, errcap);
+    if (r < 0) return -1;
+    mc_h.ntabs++;
+    mc_h.active = mc_h.next_id;
+    return mc_h.next_id++;
+}
+
+static void mc_host_close_tab(int id) {
+    int i = mc_host_index_of(id), j, pos = i;
+    if (i < 0) return;
+    mc_tab_close(&mc_h.tabs[i]);
+    for (j = i; j + 1 < mc_h.ntabs; j++) mc_h.tabs[j] = mc_h.tabs[j + 1];
+    mc_h.ntabs--;
+    memset(&mc_h.tabs[mc_h.ntabs], 0, sizeof(mc_tab));
+    mc_h.tabs[mc_h.ntabs].master = -1;
+    for (j = 0; j < mc_h.ntabs; j++) if (mc_h.tabs[j].parent == id) mc_h.tabs[j].parent = 0;
+    if (mc_h.active == id)
+        mc_h.active = mc_h.ntabs ? mc_h.tabs[pos > 0 ? pos - 1 : 0].id : 0;
+}
+
+/* ---- arguments of a request ---- */
+
+typedef struct {
+    int argc, at;
+    char **argv;
+    mc_buf *out, *err;
+    int rc;
+} mc_req;
+
+static void mc_fail(mc_req *q, const char *who, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    tx_vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    mc_buf_fmt(q->err, "minicon %s: %s\n", who, tmp);
+    q->rc = 2;
+}
+
+/* "@N" (or "N") -> N, else 0. */
+static int mc_parse_id(const char *s) {
+    int v = 0;
+    if (*s == '@') s++;
+    if (!*s) return 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); if (v > 1000000) return 0; s++; }
+    return *s ? 0 : v;
+}
+
+/* --target TAB or the active tab; reports a missing tab. */
+static mc_tab *mc_target(mc_req *q, const char *target) {
+    int id = target ? mc_parse_id(target) : mc_h.active;
+    mc_tab *t = id ? mc_host_tab(id) : 0;
+    if (!t) {
+        if (target) mc_fail(q, "cli", "terminal %s does not exist", target);
+        else mc_fail(q, "cli", "there is no active terminal");
+    }
+    return t;
+}
+
+/* ---- keys ---- */
+
+static int mc_key_bytes(const char *name, mc_tab *t, mc_buf *b) {
+    static const struct { const char *n; const char *s; } named[] = {
+        {"Enter", "\r"}, {"Return", "\r"}, {"Escape", "\033"}, {"Esc", "\033"}, {"Tab", "\t"},
+        {"Backspace", "\177"}, {"BSpace", "\177"}, {"Space", " "}, {"Home", "\033[H"}, {"End", "\033[F"},
+        {"PageUp", "\033[5~"}, {"PgUp", "\033[5~"}, {"PageDown", "\033[6~"}, {"PgDn", "\033[6~"},
+        {"Delete", "\033[3~"}, {"DC", "\033[3~"}, {"Insert", "\033[2~"}, {"IC", "\033[2~"},
+        {"F1", "\033OP"}, {"F2", "\033OQ"}, {"F3", "\033OR"}, {"F4", "\033OS"}, {"F5", "\033[15~"},
+        {"F6", "\033[17~"}, {"F7", "\033[18~"}, {"F8", "\033[19~"}, {"F9", "\033[20~"},
+        {"F10", "\033[21~"}, {"F11", "\033[23~"}, {"F12", "\033[24~"}, {0, 0}
+    };
+    static const char *arrows[] = {"Up", "Down", "Right", "Left"};
+    int i, ctrl = 0, alt = 0;
+    const char *k = name;
+    for (;;) {
+        if (!strncmp(k, "Ctrl+", 5) || !strncmp(k, "C-", 2)) { ctrl = 1; k += k[1] == '-' ? 2 : 5; }
+        else if (!strncmp(k, "Alt+", 4) || !strncmp(k, "M-", 2)) { alt = 1; k += k[1] == '-' ? 2 : 4; }
+        else break;
+    }
+    if (alt) mc_buf_ch(b, '\033');
+    for (i = 0; i < 4; i++)
+        if (!strcmp(k, arrows[i])) {
+            int app = t && vt_screen_mode(t->scr, VT_MODE_APP_CURSOR);
+            mc_buf_ch(b, '\033'); mc_buf_ch(b, app ? 'O' : '['); mc_buf_ch(b, "ABCD"[i]);
+            return 1;
+        }
+    for (i = 0; named[i].n; i++) if (!strcmp(k, named[i].n)) { mc_buf_str(b, named[i].s); return 1; }
+    if (k[0] && !k[1]) {
+        char c = k[0];
+        if (ctrl) {
+            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 1);
+            else if (c >= '@' && c <= '_') c = (char)(c - '@');
+            else if (c == '?') c = 127;
+            else return 0;
+        }
+        mc_buf_ch(b, c);
+        return 1;
+    }
+    return 0;
+}
+
+/* ---- JSON replies ---- */
+
+static void mc_json_tab(mc_buf *o, mc_tab *t, const char *ind) {
+    mc_buf_fmt(o, "%s{\n%s  \"id\": \"@%d\",\n%s  \"parent\": ", ind, ind, t->id, ind);
+    if (t->parent) mc_buf_fmt(o, "\"@%d\"", t->parent); else mc_buf_str(o, "null");
+    mc_buf_fmt(o, ",\n%s  \"title\": ", ind);
+    {
+        mc_buf title = {0};
+        mc_tab_title(t, &title);
+        mc_buf_json(o, title.p ? title.p : "", title.n);
+        mc_buf_free(&title);
+    }
+    mc_buf_fmt(o, ",\n%s  \"active\": %s,\n%s  \"kind\": \"terminal\",\n%s  \"browser\": null,\n", ind,
+               t->id == mc_h.active ? "true" : "false", ind, ind);
+    mc_buf_fmt(o, "%s  \"child_alive\": %s,\n%s  \"child_exit_code\": ", ind, t->alive ? "true" : "false", ind);
+    if (t->exit_known && t->exit_code >= 0) mc_buf_fmt(o, "%d", t->exit_code); else mc_buf_str(o, "null");
+    mc_buf_fmt(o, ",\n%s  \"cols\": %d,\n%s  \"rows\": %d\n%s}", ind, vt_screen_cols(t->scr), ind,
+               vt_screen_rows(t->scr), ind);
+}
+
+static void mc_cli_list_tabs(mc_req *q) {
+    int i;
+    mc_buf_str(q->out, "{\n  \"tabs\": [");
+    for (i = 0; i < mc_h.ntabs; i++) {
+        mc_buf_str(q->out, i ? ",\n" : "\n");
+        mc_json_tab(q->out, &mc_h.tabs[i], "    ");
+    }
+    mc_buf_str(q->out, mc_h.ntabs ? "\n  ]\n}\n" : "]\n}\n");
+}
+
+/* ---- screen search for wait-text ---- */
+
+static int mc_screen_has(mc_tab *t, const char *text) {
+    mc_buf b = {0};
+    int hit;
+    mc_tab_capture(t, &b);
+    hit = b.p && strstr(b.p, text) != 0;
+    mc_buf_free(&b);
+    return hit;
+}
+
+/* ---- cli verbs ---- */
+
+static const char *mc_cli_usage =
+    "usage: minicon cli [--control ENDPOINT] <list-tabs|close-window|detach-gui|attach-gui|new-tab|"
+    "select-tab|close-tab|capture-pane|send-text|send-paste|send-keys|wait-text|wait-tab-exit> ...\n"
+    "       --control is required unless MINICON_CONTROL is set\n"
+    "       --target self uses this Console child's MINICON_TAB_ID\n";
+
+static const char *mc_cli_windowed[] = {
+    "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer", "resize-window", "screenshot-pane",
+    "send-ui-ime", "send-ui-keys", "send-ui-mouse", "send-mouse", "send-wheel", 0
+};
+
+/* Options shared by the cli verbs: --target, --timeout-ms, --parent, --file, --max-bytes,
+   --output; the rest are positional. Returns the positional count, -1 after an error. */
+typedef struct {
+    const char *target, *parent, *file, *output;
+    long timeout_ms, max_bytes;
+    int npos;
+    char *pos[64];
+} mc_opts;
+
+static int mc_cli_opts(mc_req *q, mc_opts *o) {
+    int i;
+    memset(o, 0, sizeof *o);
+    o->timeout_ms = MC_WAIT_DEFAULT_MS;
+    o->max_bytes = -1;
+    for (i = q->at; i < q->argc; i++) {
+        char *a = q->argv[i];
+        const char **slot = 0;
+        long *num = 0;
+        if (!strcmp(a, "--target")) slot = &o->target;
+        else if (!strcmp(a, "--parent")) slot = &o->parent;
+        else if (!strcmp(a, "--file")) slot = &o->file;
+        else if (!strcmp(a, "--output")) slot = &o->output;
+        else if (!strcmp(a, "--timeout-ms")) num = &o->timeout_ms;
+        else if (!strcmp(a, "--max-bytes")) num = &o->max_bytes;
+        else if (a[0] == '-' && a[1] == '-' && a[2]) { mc_fail(q, "cli", "unexpected argument \"%s\"", a); return -1; }
+        else { if (o->npos < 64) o->pos[o->npos++] = a; continue; }
+        if (i + 1 >= q->argc) { mc_fail(q, "cli", "%s needs a value", a); return -1; }
+        i++;
+        if (slot) *slot = q->argv[i];
+        else {
+            char *end;
+            *num = strtol(q->argv[i], &end, 10);
+            if (*end || *num < 0) { mc_fail(q, "cli", "%s needs a number, got \"%s\"", a, q->argv[i]); return -1; }
+        }
+    }
+    return o->npos;
+}
+
+/* The text of send-text/send-paste: one positional TEXT or --file PATH. */
+static int mc_cli_text(mc_req *q, mc_opts *o, mc_buf *text) {
+    if (o->file) {
+        unsigned char *data = 0;
+        int64_t n = 0;
+        int r = sy_read_file(o->file, &data, &n, 64 << 20);
+        if (r < 0) { mc_fail(q, "cli", "cannot read %s: %s", o->file, strerror(-r)); return -1; }
+        mc_buf_put(text, data, (long)n);
+        free(data);
+        return 0;
+    }
+    if (o->npos != 1) { mc_fail(q, "cli", "%s takes one TEXT or --file PATH", q->argv[q->at - 1]); return -1; }
+    mc_buf_str(text, o->pos[0]);
+    return 0;
+}
+
+/* Run one cli request. Returns 1 when the reply is ready, 0 when it waits (C keeps it). */
+static int mc_cli(mc_req *q, mc_conn *c) {
+    const char *verb = q->at < q->argc ? q->argv[q->at++] : "";
+    mc_opts o;
+    mc_tab *t;
+    int i;
+    if (!*verb) { mc_buf_str(q->err, mc_cli_usage); q->rc = 2; return 1; }
+    for (i = 0; mc_cli_windowed[i]; i++)
+        if (!strcmp(verb, mc_cli_windowed[i])) {
+            mc_fail(q, "cli", "%s needs a window; this MiniCon cx build has no window backend yet (plan M3)", verb);
+            return 1;
+        }
+    if (mc_cli_opts(q, &o) < 0) return 1;
+    if (!strcmp(verb, "list-tabs")) { mc_cli_list_tabs(q); return 1; }
+    if (!strcmp(verb, "attach-gui")) {
+        /* No window backend in M1: every session already runs detached, so attaching changes
+           nothing and new-tab works without it. */
+        mc_buf_str(q->out, "{\n  \"attached\": false,\n  \"window\": \"none in this build\"\n}\n");
+        return 1;
+    }
+    if (!strcmp(verb, "detach-gui")) { mc_buf_str(q->out, "{\n  \"detached\": true\n}\n"); return 1; }
+    if (!strcmp(verb, "close-window")) {
+        mc_buf_str(q->out, "{\n  \"closing\": true\n}\n");
+        mc_h.closing = 1;
+        return 1;
+    }
+    if (!strcmp(verb, "new-tab")) {
+        char err[512];
+        int parent = 0, id;
+        if (o.parent) {
+            parent = mc_parse_id(o.parent);
+            if (!parent || !mc_host_tab(parent)) { mc_fail(q, "cli", "terminal %s does not exist", o.parent); return 1; }
+        }
+        id = mc_host_new_tab(parent, mc_h.shell_argv, err, (int)sizeof err);
+        if (id < 0) { mc_fail(q, "cli", "%s", err); return 1; }
+        mc_buf_fmt(q->out, "{\n  \"id\": \"@%d\",\n  \"parent\": ", id);
+        if (parent) mc_buf_fmt(q->out, "\"@%d\"\n}\n", parent); else mc_buf_str(q->out, "null\n}\n");
+        return 1;
+    }
+    if (!strcmp(verb, "select-tab") || !strcmp(verb, "close-tab")) {
+        if (!o.target) { mc_fail(q, "cli", "%s needs --target TAB", verb); return 1; }
+        if (!(t = mc_target(q, o.target))) return 1;
+        if (verb[0] == 's') { mc_h.active = t->id; mc_buf_fmt(q->out, "{\n  \"selected\": \"@%d\"\n}\n", t->id); }
+        else { int id = t->id; mc_host_close_tab(id); mc_buf_fmt(q->out, "{\n  \"closed\": \"@%d\"\n}\n", id); }
+        return 1;
+    }
+    if (!strcmp(verb, "capture-pane")) {
+        mc_buf text = {0};
+        if (o.npos) { mc_fail(q, "cli", "unexpected argument \"%s\"", o.pos[0]); return 1; }
+        if (!(t = mc_target(q, o.target))) return 1;
+        mc_tab_capture(t, &text);
+        if (o.max_bytes >= 0 && text.n > o.max_bytes) text.n = o.max_bytes;
+        if (o.output) {
+            int r = sy_write_atomic(o.output, text.p ? text.p : "", text.n, 0644);
+            if (r < 0) mc_fail(q, "cli", "cannot write %s: %s", o.output, strerror(-r));
+            else mc_buf_fmt(q->out, "{\n  \"bytes\": %ld,\n  \"output\": ", text.n), mc_buf_jsonz(q->out, o.output),
+                 mc_buf_str(q->out, "\n}\n");
+        } else mc_buf_put(q->out, text.p, text.n);
+        mc_buf_free(&text);
+        return 1;
+    }
+    if (!strcmp(verb, "send-text") || !strcmp(verb, "send-paste")) {
+        mc_buf text = {0};
+        if (!(t = mc_target(q, o.target))) return 1;
+        if (mc_cli_text(q, &o, &text) < 0) { mc_buf_free(&text); return 1; }
+        if (verb[5] == 'p' && vt_screen_mode(t->scr, VT_MODE_BRACKETED_PASTE)) {
+            mc_tab_send(t, "\033[200~", 6); mc_tab_send(t, text.p, text.n); mc_tab_send(t, "\033[201~", 6);
+        } else mc_tab_send(t, text.p, text.n);
+        mc_buf_fmt(q->out, "{\n  \"sent_bytes\": %ld\n}\n", text.n);
+        mc_buf_free(&text);
+        return 1;
+    }
+    if (!strcmp(verb, "send-keys")) {
+        mc_buf bytes = {0};
+        if (!(t = mc_target(q, o.target))) return 1;
+        if (!o.npos) { mc_fail(q, "cli", "send-keys needs at least one KEY"); return 1; }
+        for (i = 0; i < o.npos; i++)
+            if (!mc_key_bytes(o.pos[i], t, &bytes)) { mc_fail(q, "cli", "unknown key \"%s\"", o.pos[i]); mc_buf_free(&bytes); return 1; }
+        mc_tab_send(t, bytes.p, bytes.n);
+        mc_buf_fmt(q->out, "{\n  \"sent_bytes\": %ld\n}\n", bytes.n);
+        mc_buf_free(&bytes);
+        return 1;
+    }
+    if (!strcmp(verb, "wait-text") || !strcmp(verb, "wait-tab-exit")) {
+        int text = verb[5] == 't';
+        if (text && o.npos != 1) { mc_fail(q, "cli", "wait-text takes one TEXT"); return 1; }
+        if (!text && !o.target) { mc_fail(q, "cli", "wait-tab-exit needs --target TAB"); return 1; }
+        if (!(t = mc_target(q, o.target))) return 1;
+        c->waiting = text ? 1 : 2;
+        c->wait_tab = t->id;
+        c->wait_text = text ? strdup(o.pos[0]) : 0;
+        c->deadline = sy_now_ms() + o.timeout_ms;
+        return 0;
+    }
+    mc_fail(q, "cli", "unknown minicon cli command \"%s\"", verb);
+    mc_buf_str(q->err, mc_cli_usage);
+    return 1;
+}
+
+/* ---- mux verbs (tmux-shaped; window index = position, @ID canonical) ---- */
+
+static mc_tab *mc_mux_target(mc_req *q, const char *spec) {
+    char *end;
+    long ix;
+    if (!spec) { mc_tab *t = mc_host_tab(mc_h.active); if (!t) mc_fail(q, "mux", "there is no active window"); return t; }
+    if (spec[0] == '@') {
+        mc_tab *t = mc_host_tab(mc_parse_id(spec));
+        if (!t) mc_fail(q, "mux", "target \"%s\": no window has ID %s", spec, spec);
+        return t;
+    }
+    ix = strtol(spec, &end, 10);
+    if (*end || ix < 0) { mc_fail(q, "mux", "target \"%s\": expected a window index or @ID", spec); return 0; }
+    if (ix >= mc_h.ntabs) {
+        mc_fail(q, "mux", "target \"%s\": window index %ld is out of range; %d window(s) are open. Note that "
+                "tmux-style indices renumber when a window closes, which is why @ID is MiniCon's canonical handle",
+                spec, ix, mc_h.ntabs);
+        return 0;
+    }
+    return &mc_h.tabs[ix];
+}
+
+static void mc_mux_format(mc_buf *o, const char *fmt, int ix, mc_tab *t) {
+    const char *p = fmt;
+    while (*p) {
+        const char *e;
+        if (p[0] == '#' && p[1] == '{' && (e = strchr(p, '}'))) {
+            char key[64];
+            int n = (int)(e - p - 2);
+            snprintf(key, sizeof key, "%.*s", n, p + 2);
+            if (!strcmp(key, "window_index")) mc_buf_fmt(o, "%d", ix);
+            else if (!strcmp(key, "window_id") || !strcmp(key, "pane_id")) mc_buf_fmt(o, "@%d", t->id);
+            else if (!strcmp(key, "window_active")) mc_buf_str(o, t->id == mc_h.active ? "*" : "");
+            else if (!strcmp(key, "pane_active")) mc_buf_str(o, t->id == mc_h.active ? "1" : "0");
+            else if (!strcmp(key, "pane_dead")) mc_buf_str(o, t->alive ? "0" : "1");
+            else if (!strcmp(key, "window_name") || !strcmp(key, "pane_title")) mc_tab_title(t, o);
+            else if (!strcmp(key, "pane_width")) mc_buf_fmt(o, "%d", vt_screen_cols(t->scr));
+            else if (!strcmp(key, "pane_height")) mc_buf_fmt(o, "%d", vt_screen_rows(t->scr));
+            p = e + 1;
+        } else mc_buf_ch(o, *p++);
+    }
+    mc_buf_ch(o, '\n');
+}
+
+static void mc_mux(mc_req *q) {
+    const char *verb = q->at < q->argc ? q->argv[q->at++] : "";
+    const char *target = 0, *fmt = 0;
+    int literal = 0, print = 0, npos = 0, i;
+    char *pos[64];
+    mc_tab *t;
+    for (i = q->at; i < q->argc; i++) {
+        char *a = q->argv[i];
+        if ((!strcmp(a, "-t") || !strcmp(a, "-F")) && i + 1 < q->argc) { if (a[1] == 't') target = q->argv[++i]; else fmt = q->argv[++i]; }
+        else if (!strcmp(a, "-l")) literal = 1;
+        else if (!strcmp(a, "-p")) print = 1;
+        else if (npos < 64) pos[npos++] = a;
+    }
+    if (!strcmp(verb, "list-windows")) {
+        for (i = 0; i < mc_h.ntabs; i++) mc_mux_format(q->out, fmt ? fmt : "#{window_index}: #{window_name}#{window_active}", i, &mc_h.tabs[i]);
+        return;
+    }
+    if (!strcmp(verb, "list-panes")) {
+        for (i = 0; i < mc_h.ntabs; i++)
+            mc_mux_format(q->out, fmt ? fmt : "#{pane_id} #{pane_width} #{pane_height} #{pane_active} #{pane_dead}", i, &mc_h.tabs[i]);
+        return;
+    }
+    if (!strcmp(verb, "send-keys")) {
+        mc_buf bytes = {0};
+        if (!(t = mc_mux_target(q, target))) return;
+        for (i = 0; i < npos; i++)
+            if (literal || !mc_key_bytes(pos[i], t, &bytes)) mc_buf_str(&bytes, pos[i]);
+        mc_tab_send(t, bytes.p, bytes.n);
+        mc_buf_free(&bytes);
+        return;
+    }
+    if (!strcmp(verb, "capture-pane")) {
+        mc_buf text = {0};
+        if (!(t = mc_mux_target(q, target))) return;
+        mc_tab_capture(t, &text);
+        if (print) mc_buf_put(q->out, text.p, text.n);
+        mc_buf_free(&text);
+        return;
+    }
+    if (!strcmp(verb, "kill-window") || !strcmp(verb, "kill-pane")) {
+        if (!(t = mc_mux_target(q, target))) return;
+        mc_host_close_tab(t->id);
+        return;
+    }
+    mc_fail(q, "mux", "unknown minicon mux command \"%s\" (list-windows, list-panes, send-keys, capture-pane, kill-window)", verb);
+}
+
+/* ---- connections ---- */
+
+static void mc_conn_reply(mc_conn *c, int rc, mc_buf *out, mc_buf *err) {
+    mc_buf head = {0};
+    mc_buf_fmt(&head, "%d %ld %ld\n", rc, out->n, err->n);
+    sy_fd_nonblock(c->fd, 0);
+    sy_write_all(c->fd, head.p, head.n);
+    if (out->n) sy_write_all(c->fd, out->p, out->n);
+    if (err->n) sy_write_all(c->fd, err->p, err->n);
+    mc_buf_free(&head);
+    sy_close(c->fd);
+    mc_buf_free(&c->in);
+    free(c->wait_text);
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+}
+
+static void mc_conn_request(mc_conn *c) {
+    static char *argv[MC_WIRE_MAX_ARGS + 1];
+    mc_buf store = {0}, out = {0}, err = {0};
+    mc_req q;
+    int argc = 0, r = mc_wire_parse(c->in.p, c->in.n, &store, &argc, argv), done = 1;
+    if (r == 0) { mc_buf_free(&store); return; }
+    memset(&q, 0, sizeof q);
+    q.out = &out; q.err = &err;
+    if (r < 0 || argc < 1) { mc_buf_str(&err, "minicon: malformed control request\n"); q.rc = 2; }
+    else {
+        q.argc = argc; q.argv = argv; q.at = 1;
+        if (!strcmp(argv[0], "cli")) done = mc_cli(&q, c);
+        else if (!strcmp(argv[0], "mux")) mc_mux(&q);
+        else { mc_buf_str(&err, "minicon: unknown control family\n"); q.rc = 2; }
+    }
+    if (done) mc_conn_reply(c, q.rc, &out, &err);
+    else mc_buf_reset(&c->in);
+    mc_buf_free(&store); mc_buf_free(&out); mc_buf_free(&err);
+}
+
+/* Answer a waiting connection when its condition holds or its time is up. */
+static void mc_conn_check_wait(mc_conn *c, long now) {
+    mc_buf out = {0}, err = {0};
+    mc_tab *t = mc_host_tab(c->wait_tab);
+    int rc = -1;
+    if (!t) { mc_buf_fmt(&err, "minicon cli: terminal @%d was closed while waiting\n", c->wait_tab); rc = 2; }
+    else if (c->waiting == 1 && mc_screen_has(t, c->wait_text)) { mc_buf_str(&out, "{\n  \"matched\": true\n}\n"); rc = 0; }
+    else if (c->waiting == 2 && !t->alive) {
+        mc_buf_fmt(&out, "{\n  \"id\": \"@%d\",\n  \"child_exit_code\": ", t->id);
+        if (t->exit_code >= 0) mc_buf_fmt(&out, "%d\n}\n", t->exit_code); else mc_buf_str(&out, "null\n}\n");
+        rc = 0;
+    } else if (now >= c->deadline) {
+        if (c->waiting == 1) mc_buf_fmt(&err, "minicon cli: wait-text timed out waiting for \"%s\"\n", c->wait_text);
+        else mc_buf_fmt(&err, "minicon cli: wait-tab-exit timed out waiting for @%d\n", c->wait_tab);
+        rc = 2;
+    }
+    if (rc >= 0) mc_conn_reply(c, rc, &out, &err);
+    mc_buf_free(&out); mc_buf_free(&err);
+}
+
+/* ---- endpoint ---- */
+
+/* Bind the control endpoint SPEC ("unix:PATH"). 0, or -1 with a message on stderr. */
+static int mc_host_listen(const char *spec) {
+    const char *path;
+    int fd;
+    if (strncmp(spec, "unix:", 5) || !spec[5]) {
+        fprintf(stderr, "minicon: control endpoint unavailable: %s: this build serves unix:PATH endpoints only\n", spec);
+        return -1;
+    }
+    path = spec + 5;
+    if (strlen(path) >= sizeof mc_h.sock_path) { fprintf(stderr, "minicon: control endpoint unavailable: %s: path too long\n", spec); return -1; }
+    fd = sy_unix_connect(path, 500);
+    if (fd >= 0) {
+        sy_close(fd);
+        fprintf(stderr, "minicon: control endpoint unavailable: %s is in use by another MiniCon\n", spec);
+        return -1;
+    }
+    if (sy_exists(path)) sy_unlink(path);   /* a stale socket left by a host that died */
+    fd = sy_unix_listen(path, 16);
+    if (fd < 0) { fprintf(stderr, "minicon: control endpoint unavailable: %s: %s\n", spec, strerror(-fd)); return -1; }
+    sy_chmod(path, 0600);
+    sy_fd_nonblock(fd, 1);
+    sy_fd_cloexec(fd, 1);
+    snprintf(mc_h.sock_path, sizeof mc_h.sock_path, "%s", path);
+    snprintf(mc_h.endpoint, sizeof mc_h.endpoint, "%s", spec);
+    mc_h.listen_fd = fd;
+    return 0;
+}
+
+static void mc_host_accept(void) {
+    int i, fd = sy_tcp_accept(mc_h.listen_fd, 0);
+    if (fd < 0) return;
+    for (i = 0; i < MC_MAX_CONNS; i++)
+        if (mc_h.conns[i].fd < 0) {
+            memset(&mc_h.conns[i], 0, sizeof(mc_conn));
+            mc_h.conns[i].fd = fd;
+            sy_fd_nonblock(fd, 1);
+            sy_fd_cloexec(fd, 1);
+            return;
+        }
+    sy_close(fd);   /* full: the client sees end of stream and reports it */
+}
+
+static void mc_conn_read(mc_conn *c) {
+    char tmp[16384];
+    long k = sy_read_once(c->fd, tmp, sizeof tmp);
+    if (k == -EAGAIN || k == -EINTR) return;
+    if (k <= 0 || c->in.n + k > MC_WIRE_MAX_REQ) {
+        sy_close(c->fd); mc_buf_free(&c->in); free(c->wait_text);
+        memset(c, 0, sizeof *c); c->fd = -1;
+        return;
+    }
+    if (c->waiting) return;   /* nothing more is expected while waiting */
+    mc_buf_put(&c->in, tmp, k);
+    mc_conn_request(c);
+}
+
+/* ---- snapshot (--emit-snapshot) ---- */
+
+static void mc_host_snapshot(void) {
+    mc_tab *t = mc_host_tab(mc_h.active);
+    mc_buf b = {0}, title = {0};
+    int r, rows, row, col, vis;
+    if (!t) return;
+    rows = vt_screen_rows(t->scr);
+    vt_screen_cursor(t->scr, &row, &col, &vis);
+    mc_tab_title(t, &title);
+    mc_buf_fmt(&b, "{\n  \"cols\": %d,\n  \"rows\": %d,\n  \"title\": ", vt_screen_cols(t->scr), rows);
+    mc_buf_json(&b, title.p ? title.p : "", title.n);
+    mc_buf_str(&b, ",\n  \"rows_text\": [");
+    for (r = 0; r < rows; r++) {
+        mc_buf line = {0};
+        mc_tab_row(t, r, &line);
+        mc_buf_str(&b, r ? ",\n    " : "\n    ");
+        mc_buf_json(&b, line.p ? line.p : "", line.n);
+        mc_buf_free(&line);
+    }
+    mc_buf_fmt(&b, "\n  ],\n  \"cursor\": {\n    \"row\": %d,\n    \"col\": %d,\n    \"visible_now\": %s\n  },\n", row, col,
+               vis ? "true" : "false");
+    mc_buf_fmt(&b, "  \"scroll_offset\": 0,\n  \"max_scrollback\": %d,\n  \"selection\": null,\n", vt_screen_scrollback(t->scr));
+    mc_buf_fmt(&b, "  \"child_alive\": %s,\n  \"child_exit_code\": ", t->alive ? "true" : "false");
+    if (t->exit_known && t->exit_code >= 0) mc_buf_fmt(&b, "%d\n}\n", t->exit_code); else mc_buf_str(&b, "null\n}\n");
+    /* A path that cannot be written (missing directory, read-only) is not fatal: the session
+       goes on, as in Rust MiniCon. */
+    if (!b.oom) sy_write_atomic(mc_h.snapshot, b.p, b.n, 0644);
+    mc_buf_free(&b); mc_buf_free(&title);
+}
+
+/* ---- the loop ---- */
+
+static void mc_host_shutdown(void) {
+    int i;
+    for (i = 0; i < MC_MAX_CONNS; i++)
+        if (mc_h.conns[i].fd >= 0) { sy_close(mc_h.conns[i].fd); mc_buf_free(&mc_h.conns[i].in); free(mc_h.conns[i].wait_text); }
+    while (mc_h.ntabs) mc_host_close_tab(mc_h.tabs[mc_h.ntabs - 1].id);
+    if (mc_h.listen_fd >= 0) { sy_close(mc_h.listen_fd); sy_unlink(mc_h.sock_path); }
+}
+
+static volatile int mc_host_stop;
+static void mc_host_on_term(int sig) { (void)sig; mc_host_stop = 1; }
+
+/* Run the host. ARGV is the first tab's program; SHELL_ARGV what new-tab starts. */
+int mc_host_run(const char *control, char **argv, char **shell_argv, const char *cwd, int rows, int cols,
+                const char *snapshot, const char *self) {
+    static sy_pollfd_t pf[1 + MC_MAX_CONNS + MC_MAX_TABS];
+    static int pf_kind[1 + MC_MAX_CONNS + MC_MAX_TABS], pf_ix[1 + MC_MAX_CONNS + MC_MAX_TABS];
+    char err[600];
+    int i;
+    memset(&mc_h, 0, sizeof mc_h);
+    mc_h.listen_fd = -1;
+    for (i = 0; i < MC_MAX_CONNS; i++) mc_h.conns[i].fd = -1;
+    for (i = 0; i < MC_MAX_TABS; i++) mc_h.tabs[i].master = -1;
+    mc_h.next_id = 1;
+    mc_h.shell_argv = shell_argv;
+    mc_h.cwd = cwd;
+    mc_h.rows = rows; mc_h.cols = cols;
+    mc_h.snapshot = snapshot;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, mc_host_on_term);
+    sy_sig_handle(SIGINT, mc_host_on_term);
+    if (control && mc_host_listen(control) < 0) return 1;
+    if (control) sy_setenv("MINICON_CONTROL", control, 1);
+    if (self) sy_setenv("MINICON_BIN", self, 1);
+    snprintf(err, sizeof err, "%d", (int)sy_pid());
+    sy_setenv("MINICON_INSTANCE_ID", err, 1);
+    if (!sy_env_or("TERM", 0)) sy_setenv("TERM", "xterm-256color", 1);
+    if (mc_host_new_tab(0, argv, err, (int)sizeof err) < 0) {
+        fprintf(stderr, "minicon: cmd_spawn_failed: %s\n", err);
+        mc_host_shutdown();
+        return 1;
+    }
+    while (!mc_h.closing && !mc_host_stop) {
+        int n = 0, r;
+        long now, wait_ms = 50;
+        if (mc_h.listen_fd >= 0) { pf[n].fd = mc_h.listen_fd; pf[n].events = SY_POLLIN; pf_kind[n] = 0; n++; }
+        for (i = 0; i < MC_MAX_CONNS; i++)
+            if (mc_h.conns[i].fd >= 0) { pf[n].fd = mc_h.conns[i].fd; pf[n].events = SY_POLLIN; pf_kind[n] = 1; pf_ix[n] = i; n++; }
+        for (i = 0; i < mc_h.ntabs; i++)
+            if (mc_h.tabs[i].master >= 0) {
+                pf[n].fd = mc_h.tabs[i].master;
+                pf[n].events = (short)(SY_POLLIN | (mc_h.tabs[i].out.n ? SY_POLLOUT : 0));
+                pf_kind[n] = 2; pf_ix[n] = mc_h.tabs[i].id; n++;
+            }
+        r = sy_poll(pf, n, wait_ms);
+        if (r < 0 && r != -EINTR) { fprintf(stderr, "minicon: poll failed: %s\n", strerror(-r)); break; }
+        for (i = 0; i < n && r > 0; i++) {
+            if (!pf[i].revents) continue;
+            if (pf_kind[i] == 0) mc_host_accept();
+            else if (pf_kind[i] == 1) { if (mc_h.conns[pf_ix[i]].fd == pf[i].fd) mc_conn_read(&mc_h.conns[pf_ix[i]]); }
+            else {
+                mc_tab *t = mc_host_tab(pf_ix[i]);
+                if (!t || t->master != pf[i].fd) continue;
+                if (pf[i].revents & SY_POLLOUT) mc_tab_flush(t);
+                if (pf[i].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR))
+                    if (mc_tab_pump(t) < 0) { sy_close(t->master); t->master = -1; }
+            }
+        }
+        for (i = 0; i < mc_h.ntabs; i++) { mc_tab_flush(&mc_h.tabs[i]); mc_tab_reap(&mc_h.tabs[i]); }
+        now = sy_now_ms();
+        for (i = 0; i < MC_MAX_CONNS; i++)
+            if (mc_h.conns[i].fd >= 0 && mc_h.conns[i].waiting) mc_conn_check_wait(&mc_h.conns[i], now);
+        if (mc_h.snapshot && now >= mc_h.snapshot_due) {
+            mc_tab *t = mc_host_tab(mc_h.active);
+            long fed = t ? t->fed : 0;
+            if (fed != mc_h.snapshot_fed) { mc_host_snapshot(); mc_h.snapshot_fed = fed; }
+            mc_h.snapshot_due = now + 100;
+        }
+    }
+    mc_host_shutdown();
+    return 0;
+}

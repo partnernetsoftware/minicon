@@ -1,0 +1,56 @@
+/* cx/src/wire.cx: the control wire between `minicon cli|mux` and the host (plan T1.4).
+ *
+ * Internal to one MiniCon build, like the Rust one: the public contract is the command line.
+ * Request:  "MC1 <argc>\n" then per argument "<len>\n<bytes>".
+ * Reply:    "<exit code> <stdout len> <stderr len>\n" then the stdout bytes, then stderr. */
+#pragma cx use mc.buf
+
+enum { MC_WIRE_MAX_ARGS = 256, MC_WIRE_MAX_REQ = 16 << 20 };
+
+void mc_wire_request(mc_buf *b, int argc, char **argv) {
+    int i;
+    mc_buf_fmt(b, "MC1 %d\n", argc);
+    for (i = 0; i < argc; i++) {
+        long n = (long)strlen(argv[i]);
+        mc_buf_fmt(b, "%ld\n", n);
+        mc_buf_put(b, argv[i], n);
+    }
+}
+
+static long mc_wire_num(const char *p, long n, long *at) {
+    long v = 0, i = *at;
+    if (i >= n || p[i] < '0' || p[i] > '9') return -1;
+    while (i < n && p[i] >= '0' && p[i] <= '9') { v = v * 10 + (p[i] - '0'); if (v > MC_WIRE_MAX_REQ) return -1; i++; }
+    *at = i;
+    return v;
+}
+
+/* Parse a request in P (N bytes). 1 complete (ARGV points into a NUL-split copy in STORE),
+   0 incomplete, -1 malformed. */
+int mc_wire_parse(const char *p, long n, mc_buf *store, int *argc, char **argv) {
+    long at = 4, k, i, offs[MC_WIRE_MAX_ARGS];
+    long cnt;
+    if (n < 4) return memcmp(p, "MC1 ", (size_t)n) ? -1 : 0;
+    if (memcmp(p, "MC1 ", 4)) return -1;
+    cnt = mc_wire_num(p, n, &at);
+    if (at >= n) return 0;
+    if (cnt < 0 || cnt > MC_WIRE_MAX_ARGS || p[at] != '\n') return -1;
+    at++;
+    mc_buf_reset(store);
+    for (i = 0; i < cnt; i++) {
+        k = mc_wire_num(p, n, &at);
+        if (at >= n) return 0;
+        if (k < 0 || p[at] != '\n') return -1;
+        at++;
+        if (n - at < k) return 0;
+        offs[i] = store->n;
+        mc_buf_put(store, p + at, k);
+        mc_buf_ch(store, 0);
+        at += k;
+    }
+    if (store->oom) return -1;
+    for (i = 0; i < cnt; i++) argv[i] = store->p + offs[i];
+    argv[cnt] = 0;
+    *argc = (int)cnt;
+    return 1;
+}

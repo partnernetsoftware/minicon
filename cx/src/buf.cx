@@ -1,0 +1,80 @@
+/* cx/src/buf.cx: growable byte buffer and JSON string output for the MiniCon cx build.
+ *
+ * mc_buf owns heap memory; a failed allocation sets ->oom and later writes are dropped, so a
+ * reply can be checked once at the end. */
+#pragma cx use text.fmt
+
+typedef struct {
+    char *p;
+    long n, cap;
+    int oom;
+} mc_buf;
+
+void mc_buf_free(mc_buf *b) {
+    free(b->p);
+    b->p = 0; b->n = b->cap = 0; b->oom = 0;
+}
+
+void mc_buf_reset(mc_buf *b) { b->n = 0; if (b->p) b->p[0] = 0; }
+
+static int mc_buf_room(mc_buf *b, long more) {
+    long want, cap;
+    char *p;
+    if (b->oom || more < 0) return 0;
+    want = b->n + more + 1;
+    if (want <= b->cap) return 1;
+    cap = b->cap ? b->cap : 256;
+    while (cap < want) cap *= 2;
+    p = (char *)realloc(b->p, (size_t)cap);
+    if (!p) { b->oom = 1; return 0; }
+    b->p = p; b->cap = cap;
+    return 1;
+}
+
+void mc_buf_put(mc_buf *b, const void *s, long n) {
+    if (n <= 0 || !mc_buf_room(b, n)) return;
+    memcpy(b->p + b->n, s, (size_t)n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+void mc_buf_str(mc_buf *b, const char *s) { if (s) mc_buf_put(b, s, (long)strlen(s)); }
+
+void mc_buf_ch(mc_buf *b, char c) { mc_buf_put(b, &c, 1); }
+
+void mc_buf_fmt(mc_buf *b, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = tx_vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    mc_buf_put(b, tmp, n < (int)sizeof tmp ? n : (int)sizeof tmp - 1);
+}
+
+/* Drop the first N bytes. */
+void mc_buf_consume(mc_buf *b, long n) {
+    if (n >= b->n) { mc_buf_reset(b); return; }
+    memmove(b->p, b->p + n, (size_t)(b->n - n));
+    b->n -= n;
+    b->p[b->n] = 0;
+}
+
+/* S (N bytes of UTF-8) as a JSON string, quotes included. */
+void mc_buf_json(mc_buf *b, const char *s, long n) {
+    long i;
+    mc_buf_ch(b, '"');
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { mc_buf_ch(b, '\\'); mc_buf_ch(b, (char)c); }
+        else if (c == '\n') mc_buf_str(b, "\\n");
+        else if (c == '\r') mc_buf_str(b, "\\r");
+        else if (c == '\t') mc_buf_str(b, "\\t");
+        else if (c < 0x20 || c == 0x7f) mc_buf_fmt(b, "\\u%04x", c);
+        else mc_buf_ch(b, (char)c);
+    }
+    mc_buf_ch(b, '"');
+}
+
+void mc_buf_jsonz(mc_buf *b, const char *s) { mc_buf_json(b, s, (long)strlen(s)); }
