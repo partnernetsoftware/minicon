@@ -104,3 +104,4 @@ minicon_load_portability	gdiplus_is_still_a_static_import_on_pin_745f52b2	M2	-	r
 minicon_load_portability_linux	elf_does_not_require_libxkbcommon_x11_at_load_time	M3	-	ELF must not hard-link optional X11 libs (cx: no libX11 at all)
 minicon_startup_abi	pe_entry_observes_the_crt_boolean_return_abi	M3	-	PE entry ABI of the cx-emitted app
 minicon(main.rs)	load_config+apply_startup_size+child TERM	M1	s22_config_file	minicon.json sizes the first tab, term override reaches the child (T1.6)
+minicon(control_dispatch.rs)	NewTab/SelectTab/CloseTab over workspace.rs	M1	s23_tab_tree	new-tab --parent nests in preorder, select-tab answers active, close-tab promotes children (T1.6)

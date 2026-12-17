@@ -16,6 +16,7 @@
 #pragma cx use mc.buf
 #pragma cx use mc.wire
 #pragma cx use mc.tab
+#pragma cx use mc.workspace
 
 enum { MC_MAX_TABS = 64, MC_MAX_CONNS = 64, MC_WAIT_DEFAULT_MS = 10000 };
 
@@ -30,9 +31,9 @@ typedef struct {
 
 typedef struct {
     mc_tab tabs[MC_MAX_TABS];
-    int ntabs;            /* slots in use, in creation order */
-    int active;           /* @ID number of the active tab, 0 none */
-    int next_id;
+    int ntabs;            /* slots in use, in tree (preorder) order, as ws lists them */
+    int active;           /* @ID number of the active tab, 0 none; mirrors ws.active */
+    mc_workspace ws;      /* the tab tree: ids, parentage, order, the active tab */
     mc_conn conns[MC_MAX_CONNS];
     int listen_fd;
     char sock_path[256];
@@ -61,29 +62,60 @@ static int mc_host_index_of(int id) {
     return -1;
 }
 
-static int mc_host_new_tab(int parent, char **argv, char *err, int errcap) {
-    int r;
-    mc_tab *t;
-    if (mc_h.ntabs >= MC_MAX_TABS) { snprintf(err, (size_t)errcap, "too many tabs (%d)", MC_MAX_TABS); return -1; }
-    t = &mc_h.tabs[mc_h.ntabs];
-    r = mc_tab_start(t, mc_h.next_id, parent, argv, mc_h.cwd, mc_h.rows, mc_h.cols, err, errcap);
-    if (r < 0) return -1;
-    mc_h.ntabs++;
-    mc_h.active = mc_h.next_id;
-    return mc_h.next_id++;
+/* After every change to the tree: take each tab's parent from it, put the slots in its
+   preorder (list-tabs and mux window indexes follow it) and mirror its active tab. */
+static void mc_host_sync(void) {
+    int i, j;
+    for (i = 0; i < mc_h.ntabs; i++) {
+        const mc_tabnode *nd = mc_ws_node(&mc_h.ws, (mc_tabid)mc_h.tabs[i].id);
+        mc_h.tabs[i].parent = nd ? (int)nd->parent : 0;
+    }
+    for (i = 1; i < mc_h.ntabs; i++) {
+        mc_tab t = mc_h.tabs[i];
+        int k = mc_ws_index(&mc_h.ws, (mc_tabid)t.id);
+        for (j = i; j > 0 && mc_ws_index(&mc_h.ws, (mc_tabid)mc_h.tabs[j - 1].id) > k; j--) mc_h.tabs[j] = mc_h.tabs[j - 1];
+        mc_h.tabs[j] = t;
+    }
+    mc_h.active = (int)mc_h.ws.active;
 }
 
+/* A new tab: a child of PARENT (beneath its branch) or, with 0, a new root at the end.
+   Like Rust, it becomes the active tab. */
+static int mc_host_new_tab(int parent, char **argv, char *err, int errcap) {
+    int r, id;
+    mc_tabid wid;
+    mc_tab *t;
+    if (mc_h.ntabs >= MC_MAX_TABS) { snprintf(err, (size_t)errcap, "too many tabs (%d)", MC_MAX_TABS); return -1; }
+    wid = parent ? mc_ws_add_child(&mc_h.ws, (mc_tabid)parent, "terminal") : mc_ws_add_root(&mc_h.ws, "terminal");
+    if (!wid) { snprintf(err, (size_t)errcap, "active parent is unavailable"); return -1; }
+    id = (int)wid;
+    t = &mc_h.tabs[mc_h.ntabs];
+    r = mc_tab_start(t, id, parent, argv, mc_h.cwd, mc_h.rows, mc_h.cols, err, errcap);
+    if (r < 0) { mc_ws_close(&mc_h.ws, wid); mc_host_sync(); return -1; }
+    mc_h.ntabs++;
+    mc_ws_set_active(&mc_h.ws, wid);
+    mc_host_sync();
+    return id;
+}
+
+static void mc_host_select_tab(int id) {
+    mc_ws_set_active(&mc_h.ws, (mc_tabid)id);
+    mc_host_sync();
+}
+
+/* Rust close-tab activates the target, then closes the active tab: its children move up to its
+   parent and the tab that takes its row (else the last one) becomes active. */
 static void mc_host_close_tab(int id) {
-    int i = mc_host_index_of(id), j, pos = i;
+    int i = mc_host_index_of(id), j;
     if (i < 0) return;
     mc_tab_close(&mc_h.tabs[i]);
     for (j = i; j + 1 < mc_h.ntabs; j++) mc_h.tabs[j] = mc_h.tabs[j + 1];
     mc_h.ntabs--;
     memset(&mc_h.tabs[mc_h.ntabs], 0, sizeof(mc_tab));
     mc_h.tabs[mc_h.ntabs].master = -1;
-    for (j = 0; j < mc_h.ntabs; j++) if (mc_h.tabs[j].parent == id) mc_h.tabs[j].parent = 0;
-    if (mc_h.active == id)
-        mc_h.active = mc_h.ntabs ? mc_h.tabs[pos > 0 ? pos - 1 : 0].id : 0;
+    mc_ws_set_active(&mc_h.ws, (mc_tabid)id);
+    mc_ws_close(&mc_h.ws, (mc_tabid)id);
+    mc_host_sync();
 }
 
 /* ---- arguments of a request ---- */
@@ -337,7 +369,7 @@ static int mc_cli(mc_req *q, mc_conn *c) {
     if (!strcmp(verb, "select-tab") || !strcmp(verb, "close-tab")) {
         if (!o.target) { mc_fail(q, "cli", "%s needs --target TAB", verb); return 1; }
         if (!(t = mc_target(q, o.target))) return 1;
-        if (verb[0] == 's') { mc_h.active = t->id; mc_buf_fmt(q->out, "{\n  \"selected\": \"@%d\"\n}\n", t->id); }
+        if (verb[0] == 's') { mc_host_select_tab(t->id); mc_buf_fmt(q->out, "{\n  \"active\": \"@%d\"\n}\n", t->id); }
         else { int id = t->id; mc_host_close_tab(id); mc_buf_fmt(q->out, "{\n  \"closed\": \"@%d\"\n}\n", id); }
         return 1;
     }
@@ -638,6 +670,7 @@ static void mc_host_shutdown(void) {
     for (i = 0; i < MC_MAX_CONNS; i++)
         if (mc_h.conns[i].fd >= 0) { sy_close(mc_h.conns[i].fd); mc_buf_free(&mc_h.conns[i].in); free(mc_h.conns[i].wait_text); }
     while (mc_h.ntabs) mc_host_close_tab(mc_h.tabs[mc_h.ntabs - 1].id);
+    mc_ws_free(&mc_h.ws);
     if (mc_h.listen_fd >= 0) { sy_close(mc_h.listen_fd); sy_unlink(mc_h.sock_path); }
 }
 
@@ -655,7 +688,7 @@ int mc_host_run(const char *control, char **argv, char **shell_argv, const char 
     mc_h.listen_fd = -1;
     for (i = 0; i < MC_MAX_CONNS; i++) mc_h.conns[i].fd = -1;
     for (i = 0; i < MC_MAX_TABS; i++) mc_h.tabs[i].master = -1;
-    mc_h.next_id = 1;
+    mc_ws_init(&mc_h.ws);
     mc_h.shell_argv = shell_argv;
     mc_h.cwd = cwd;
     mc_h.rows = rows; mc_h.cols = cols;

@@ -1,0 +1,37 @@
+# milestone: M1
+# The tab tree (T1.6): new-tab --parent nests beneath its parent's branch, list-tabs lists the
+# tree in preorder, select-tab answers "active", and close-tab promotes the children to the
+# closed tab's parent and activates the tab that takes its row. Expected values from Rust 0.2.26.
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+cli new-tab
+rc 0
+has "id": "@2"
+cli new-tab --parent @1
+rc 0
+has "parent": "@1"
+cli new-tab --parent @2
+rc 0
+cli new-tab
+rc 0
+cli list-tabs
+has "id": "@1",\n      "parent": null
+has "id": "@3",\n      "parent": "@1"
+has "id": "@4",\n      "parent": "@2"
+has "id": "@5",\n      "parent": null
+cli select-tab --target @2
+rc 0
+has "active": "@2"
+cli close-tab --target @2
+rc 0
+has "closed": "@2"
+cli list-tabs
+has "id": "@4",\n      "parent": null
+cli select-tab --target @5
+rc 0
+cli close-tab --target @1
+rc 0
+cli list-tabs
+has "id": "@3",\n      "parent": null
+lacks "id": "@1"
