@@ -5,7 +5,10 @@
  * in preorder with a parallel depth array. Ids come from a counter that is never reused (0 means
  * "no tab"). Closing a tab promotes its direct children to its parent. A branch move is checked
  * and built on a copy; only a successful, non-trivial move replaces the tree and bumps the
- * topology revision, which callers pass back so a stale drag is refused. */
+ * topology revision, which callers pass back so a stale drag is refused.
+ *
+ * Shifts write `arr + k`, not `&arr[k]`: with k one past the end (legal C), the macOS arm64 build of
+ * cx 0.5.135 traps on `&arr[k]` (exit 133, gap G25, cx/tests CI 154448361154). */
 #pragma cx use mc.buf
 
 typedef unsigned long long mc_tabid;
