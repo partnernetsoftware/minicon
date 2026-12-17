@@ -8,7 +8,7 @@
  * topology revision, which callers pass back so a stale drag is refused.
  *
  * Shifts write `arr + k`, not `&arr[k]`: with k one past the end (legal C), the macOS arm64 build of
- * cx 0.5.135 traps on `&arr[k]` (exit 133, gap G25, cx/tests CI 154448361154). */
+ * cx 0.5.135 trapped on `&arr[k]` (exit 133, gap G25; fixed in 0.5.136, the form stays). */
 #pragma cx use mc.buf
 
 typedef unsigned long long mc_tabid;

@@ -154,6 +154,12 @@ jobs:
           "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx.exe"
           "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/tests/parity.cx -o "$RUNNER_TEMP/parity.exe"
           "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/tests/check-config.cx -o "$RUNNER_TEMP/check-config.exe"
+      - name: PE floor check (kernel32 imports within cx's Windows floor, T2.5)
+        run: |
+          cx_ver=$(awk -F'\t' '$1=="cx"{print $2}' cx/cx.lock.tsv)
+          gh api -H "Accept: application/vnd.github.raw" "repos/partnernetsoftware/cx/contents/facts/win-floor-imports.tsv?ref=v$cx_ver" > "$RUNNER_TEMP/win-floor-imports.tsv"
+          "$RUNNER_TEMP/cx.exe" -b ${{ matrix.target }} cx/tests/check-pe-floor.cx -o "$RUNNER_TEMP/check-pe-floor.exe"
+          "$RUNNER_TEMP/check-pe-floor.exe" "$RUNNER_TEMP/win-floor-imports.tsv" "$RUNNER_TEMP/minicon-cx.exe"
       - name: Preference-file test (APPDATA path, Rust oracle)
         run: '"$RUNNER_TEMP/check-config.exe"'
       - name: Windows parity cases against the cx build
