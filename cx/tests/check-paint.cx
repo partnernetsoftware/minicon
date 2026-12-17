@@ -1,0 +1,135 @@
+/* cx/tests/check-paint.cx: M3 T3.1 software framebuffer and damage-driven paint (cx/src/paint.cx).
+ *   Damage: the first frame paints every row, an idle frame none, a one-line change only the rows
+ *   it touched plus the rows the cursor left and entered; a resize paints everything again.
+ *   Cells: Rust terminal_paint.rs / palette.rs rules on pixels (SGR backgrounds, 256 cube, RGB,
+ *   inverse, dim 55% blend, underline row, block cursor, bold brightening).
+ *   Glyphs: with a font file (argument, else DejaVu Sans Mono when present) a letter inks its
+ *   cell and a space does not; without one that part is SKIP.
+ * Run from the repository root: cx.com cx/tests/check-paint.cx [-- FONT.ttf]
+ *   -> "CHECK_PAINT pass=N total=N", exit 0. */
+#pragma cx use mc.paint
+#pragma cx use vt.screen
+#pragma cx use font.glyph
+#pragma cx use sys.fs
+
+static int ck_fail, ck_cases, ck_case_ok;
+static void ck_expect(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); ck_case_ok = 0; }
+}
+static void ck_begin(void) { ck_case_ok = 1; ck_cases++; }
+static void ck_end(void) { if (!ck_case_ok) ck_fail++; }
+
+static void feed(vt_screen *s, const char *z) { vt_screen_feed(s, z, (long)strlen(z)); }
+
+/* pixel at (X, Y) of cell (ROW, COL) */
+static uint32_t at(const mc_paint *p, int row, int col, int x, int y) {
+    return p->px[(long)(row * p->cell_h + y) * p->w + col * p->cell_w + x];
+}
+
+static int cell_all(const mc_paint *p, int row, int col, uint32_t c) {
+    int x, y;
+    for (y = 0; y < p->cell_h; y++)
+        for (x = 0; x < p->cell_w; x++)
+            if (at(p, row, col, x, y) != c) return 0;
+    return 1;
+}
+
+static int cell_has_other(const mc_paint *p, int row, int col, uint32_t c) { return !cell_all(p, row, col, c); }
+
+int main(int argc, char **argv) {
+    mc_paint p;
+    vt_screen *s;
+    fg_set *fs = 0;
+    const char *font = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+    int n, i;
+    long sum = 0;
+    for (i = 1; i < argc; i++) if (strcmp(argv[i], "--")) font = argv[i];
+
+    /* damage without a font */
+    ck_begin();
+    s = vt_screen_new(24, 80, 100);
+    mc_paint_init(&p, 0, 15);
+    ck_expect(mc_paint_size(&p, 24, 80) == 0, "size");
+    ck_expect(p.w == 80 * p.cell_w && p.h == 24 * p.cell_h, "framebuffer is cols x rows cells");
+    n = mc_paint_screen(&p, s); sum += n;
+    ck_expect(n == 24, "first frame paints every row");
+    n = mc_paint_screen(&p, s); sum += n;
+    ck_expect(n == 0, "idle frame paints nothing");
+    feed(s, "hello");
+    n = mc_paint_screen(&p, s); sum += n;
+    ck_expect(n == 1, "text on the cursor row paints that row only");
+    feed(s, "\r\n\r\nx");
+    n = mc_paint_screen(&p, s); sum += n;
+    ck_expect(n >= 2 && n <= 3, "moving down two rows paints the old and new cursor rows (+ the new text row)");
+    feed(s, "\x1b[10;1Hrow ten\x1b[3;1H");
+    n = mc_paint_screen(&p, s); sum += n;
+    ck_expect(n == 2, "an update far from the cursor paints its row and the cursor rows only");
+    ck_expect(p.frames == 5 && p.rows_painted == sum, "counters add up the frames");
+    vt_screen_resize(s, 30, 100);
+    ck_expect(mc_paint_size(&p, 30, 100) == 0, "resize");
+    n = mc_paint_screen(&p, s);
+    ck_expect(n == 30, "a resize paints every row");
+    ck_end();
+
+    /* cell colours */
+    ck_begin();
+    feed(s, "\x1b[2J\x1b[H\x1b[?25l");
+    feed(s, "\x1b[41m \x1b[48;5;21m \x1b[48;2;1;2;3m \x1b[0;7m \x1b[0m\x1b[4m \x1b[0m");
+    mc_paint_screen(&p, s);
+    ck_expect(cell_all(&p, 0, 0, 0xCD0000), "SGR 41 background is xterm red CD0000");
+    ck_expect(cell_all(&p, 0, 1, 0x0000FF), "256-colour 21 is 0000FF");
+    ck_expect(cell_all(&p, 0, 2, 0x010203), "RGB background passes through");
+    ck_expect(cell_all(&p, 0, 3, 0xF0F0F0), "inverse space shows the default foreground");
+    ck_expect(at(&p, 0, 4, 0, p.cell_h - 2) == 0xF0F0F0 && at(&p, 0, 4, 0, 0) == 0x000000
+              && at(&p, 0, 4, 0, p.cell_h - 1) == 0x000000, "underline is one row two above the bottom");
+    ck_expect(cell_all(&p, 0, 5, 0x000000), "plain space is the default background");
+    ck_expect(mc_paint_resolve(VT_COLOR_INDEX | 1, 0, p.ansi, 1) == 0xFF0000, "bold promotes red to bright");
+    ck_expect(mc_paint_resolve(VT_COLOR_INDEX | 8, 0, p.ansi, 1) == 0x7F7F7F, "bold leaves the bright range alone");
+    ck_expect(mc_paint_resolve(VT_COLOR_INDEX | 231, 0, p.ansi, 0) == 0xFFFFFF, "cube corner 231 is white");
+    ck_expect(mc_paint_resolve(VT_COLOR_INDEX | 244, 0, p.ansi, 0) == 0x808080, "grey 244 is 808080");
+    ck_end();
+
+    /* block cursor */
+    ck_begin();
+    feed(s, "\x1b[?25h\x1b[5;7H");
+    mc_paint_screen(&p, s);
+    ck_expect(cell_all(&p, 4, 6, 0xFFFFFF), "block cursor fills its cell");
+    feed(s, "\x1b[6;7H");
+    n = mc_paint_screen(&p, s);
+    ck_expect(n == 2 && cell_all(&p, 4, 6, 0x000000) && cell_all(&p, 5, 6, 0xFFFFFF), "the cursor moves and its old cell is cleaned");
+    ck_end();
+    mc_paint_free(&p);
+    vt_screen_free(s);
+
+    /* glyphs */
+    if (sy_access(font, 0) == 0 && fg_new(&fs, 256) == 0 && fg_add_file(fs, font) >= 0) {
+        ck_begin();
+        s = vt_screen_new(4, 10, 0);
+        mc_paint_init(&p, fs, 15);
+        ck_expect(p.cell_w >= 6 && p.cell_w <= 12 && p.cell_h >= 14 && p.cell_h <= 22, "cell metrics come from the font");
+        mc_paint_size(&p, 4, 10);
+        feed(s, "\x1b[?25lA \x1b[2mA\x1b[0m\x1b[7mA");
+        mc_paint_screen(&p, s);
+        ck_expect(cell_has_other(&p, 0, 0, 0x000000), "a letter inks its cell");
+        ck_expect(cell_all(&p, 0, 1, 0x000000), "a space does not");
+        {
+            int x, y;
+            uint32_t full = 0, dim = 0;
+            for (y = 0; y < p.cell_h; y++) for (x = 0; x < p.cell_w; x++) {
+                if (at(&p, 0, 0, x, y) > full) full = at(&p, 0, 0, x, y);
+                if (at(&p, 0, 2, x, y) > dim) dim = at(&p, 0, 2, x, y);
+            }
+            ck_expect(full >= 0xEEEEEE && full <= 0xF0F0F0 && (full & 255) == (full >> 16), "the darkest-to-lightest ink is the grey default foreground (coverage peaks near 255)");
+            ck_expect((dim & 255) >= 0x6A && (dim & 255) <= 0x6C, "dim text is blended 55% toward the background (F0 -> 6C at full coverage)");
+        }
+        ck_expect(at(&p, 0, 3, 0, 0) == 0xF0F0F0, "inverse letter sits on a foreground-coloured cell");
+        ck_end();
+        mc_paint_free(&p);
+        vt_screen_free(s);
+        fg_free(fs);
+    } else {
+        printf("SKIP glyphs: no font at %s\n", font);
+    }
+    printf("CHECK_PAINT pass=%d total=%d\n", ck_cases - ck_fail, ck_cases);
+    return ck_fail ? 1 : 0;
+}

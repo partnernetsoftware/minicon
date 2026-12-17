@@ -1,0 +1,225 @@
+/* mc.paint: one terminal screen into a software framebuffer, repainting only damaged rows (M3 T3.1).
+ *
+ * Port of Rust src/terminal_paint.rs (cell policy) and src/palette.rs (colours): default colours of
+ * the Neutral theme, the xterm 256 palette, bold promotes the standard 8 to bright, inverse swaps,
+ * dim blends the text 55% toward the background, underline one row two above the cell bottom,
+ * italic shears the glyph 0.21 px per row pivoting on the cell bottom, block cursor with the cell's
+ * glyph drawn in the background colour. Pixels are 0x00RRGGBB (gui.gui's layout).
+ *
+ * Damage: a row is painted when vt marks it dirty, when the cursor enters or leaves it, or after a
+ * resize (everything). mc_paint_screen clears vt's dirty flags; `rows_painted` and `frames` count
+ * the work so tests and `status` can show that an idle or one-line update repaints little. */
+#pragma cx module paint
+#pragma cx use vt.screen
+#pragma cx use font.glyph
+#pragma cx use mem.heap
+
+enum { MC_PAINT_FALLBACK_W = 8, MC_PAINT_FALLBACK_H = 16 };
+
+typedef struct {
+    uint32_t *px;               /* w * h pixels */
+    int w, h;
+    int rows, cols;
+    int cell_w, cell_h, size_px;
+    fg_set *fonts;              /* 0: no glyphs (backgrounds, underline and cursor only) */
+    uint32_t fg, bg, cursor;
+    uint32_t ansi[16];
+    int cur_row, cur_col, cur_shown; /* where the cursor was last painted */
+    int full;                   /* repaint every row next time */
+    long rows_painted, frames;
+} mc_paint;
+
+static const uint32_t mc_paint_std_ansi[16] = {
+    0x000000, 0xCD0000, 0x00CD00, 0xCDCD00, 0x0000EE, 0xCD00CD, 0x00CDCD, 0xE5E5E5,
+    0x7F7F7F, 0xFF0000, 0x00FF00, 0xFFFF00, 0x5C5CFF, 0xFF00FF, 0x00FFFF, 0xFFFFFF
+};
+
+/* The xterm 256 colour I (16..255: the 6x6x6 cube and the grey ramp). */
+uint32_t mc_paint_xterm(int i) {
+    static const unsigned char lv[6] = {0, 95, 135, 175, 215, 255};
+    if (i < 16) return mc_paint_std_ansi[i & 15];
+    if (i < 232) {
+        i -= 16;
+        return (uint32_t)lv[i / 36] << 16 | (uint32_t)lv[i / 6 % 6] << 8 | lv[i % 6];
+    }
+    i = 8 + (i - 232) * 10;
+    return (uint32_t)i << 16 | (uint32_t)i << 8 | (uint32_t)i;
+}
+
+/* vt colour C (0 default, VT_COLOR_INDEX | n, VT_COLOR_RGB | rgb) as 0x00RRGGBB. */
+uint32_t mc_paint_resolve(unsigned c, uint32_t def, const uint32_t *ansi, int bold) {
+    if (c & VT_COLOR_RGB) return c & 0xFFFFFF;
+    if (c & VT_COLOR_INDEX) {
+        int i = (int)(c & 0xFF);
+        if (i < 16) return ansi[bold && i < 8 ? i + 8 : i];
+        return mc_paint_xterm(i);
+    }
+    return def;
+}
+
+/* Rust palette::blend: each channel a + (b - a) * amount, rounded half away from zero. */
+static uint32_t mc_paint_mix(uint32_t a, uint32_t b, float amount) {
+    uint32_t out = 0;
+    int sh;
+    for (sh = 16; sh >= 0; sh -= 8) {
+        float x = (float)((a >> sh) & 255), y = (float)((b >> sh) & 255);
+        float v = x + (y - x) * amount;
+        int r = (int)(v + 0.5f);
+        if (r < 0) r = 0;
+        if (r > 255) r = 255;
+        out |= (uint32_t)r << sh;
+    }
+    return out;
+}
+
+/* Rust minicon_ui_core::pixel::blend_one. */
+static uint32_t mc_paint_over(uint32_t dst, uint32_t fg, unsigned a) {
+    unsigned inv = 255 - a;
+    uint32_t r = (((dst >> 16) & 255) * inv + ((fg >> 16) & 255) * a) / 255;
+    uint32_t g = (((dst >> 8) & 255) * inv + ((fg >> 8) & 255) * a) / 255;
+    uint32_t b = ((dst & 255) * inv + (fg & 255) * a) / 255;
+    return r << 16 | g << 8 | b;
+}
+
+/* Set up P with FONTS (may be 0) at SIZE_PX and the Neutral theme's terminal colours. */
+void mc_paint_init(mc_paint *p, fg_set *fonts, int size_px) {
+    fg_metrics m;
+    memset(p, 0, sizeof *p);
+    p->fonts = fonts;
+    p->size_px = size_px;
+    p->cell_w = MC_PAINT_FALLBACK_W;
+    p->cell_h = MC_PAINT_FALLBACK_H;
+    if (fonts && fg_metrics_get(fonts, size_px, &m) == 0 && m.cell_w > 0 && m.cell_h > 0) {
+        p->cell_w = m.cell_w;
+        p->cell_h = m.cell_h;
+    }
+    p->fg = 0xF0F0F0;
+    p->bg = 0x000000;
+    p->cursor = 0xFFFFFF;
+    memcpy(p->ansi, mc_paint_std_ansi, sizeof p->ansi);
+    p->cur_row = -1;
+    p->full = 1;
+}
+
+void mc_paint_free(mc_paint *p) {
+    mm_free(p->px);
+    p->px = 0;
+}
+
+/* Size the framebuffer for ROWS x COLS cells; everything is repainted next. 0 or -ENOMEM. */
+int mc_paint_size(mc_paint *p, int rows, int cols) {
+    long n;
+    uint32_t *px;
+    if (rows < 1 || cols < 1) return -EINVAL;
+    if (rows == p->rows && cols == p->cols && p->px) return 0;
+    n = (long)rows * p->cell_h * cols * p->cell_w;
+    px = mm_alloc((size_t)n * sizeof *px);
+    if (!px) return -ENOMEM;
+    mm_free(p->px);
+    p->px = px;
+    p->rows = rows;
+    p->cols = cols;
+    p->w = cols * p->cell_w;
+    p->h = rows * p->cell_h;
+    p->full = 1;
+    p->cur_row = -1;
+    return 0;
+}
+
+static void mc_paint_fill(mc_paint *p, int x, int y, int w, int h, uint32_t c) {
+    int i, j;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > p->w) w = p->w - x;
+    if (y + h > p->h) h = p->h - y;
+    for (j = 0; j < h; j++) {
+        uint32_t *row = p->px + (long)(y + j) * p->w + x;
+        for (i = 0; i < w; i++) row[i] = c;
+    }
+}
+
+/* Draw glyph G inside the cell box (X0, Y0, W x cell_h) in colour FG; SHEAR100 is the italic
+   slant in hundredths of a pixel per row. */
+static void mc_paint_glyph(mc_paint *p, const fg_glyph_t *g, int x0, int y0, int w, uint32_t fg, int shear100) {
+    int gy, gx, bottom = y0 + p->cell_h, right = x0 + w;
+    if (!g->alpha || g->w <= 0 || g->h <= 0) return;
+    if (bottom > p->h) bottom = p->h;
+    if (right > p->w) right = p->w;
+    for (gy = 0; gy < g->h; gy++) {
+        int py = y0 + g->y + gy, sx;
+        const unsigned char *a;
+        uint32_t *row;
+        if (py < y0 || py >= bottom || py < 0) continue;
+        sx = x0 + g->x + (shear100 ? ((bottom - py) * shear100 + 50) / 100 : 0);
+        a = g->alpha + (long)gy * g->w;
+        row = p->px + (long)py * p->w;
+        for (gx = 0; gx < g->w; gx++) {
+            int x = sx + gx;
+            if (x < x0 || x >= right || x < 0) continue;
+            if (a[gx]) row[x] = mc_paint_over(row[x], fg, a[gx]);
+        }
+    }
+}
+
+static int mc_paint_glyph_of(mc_paint *p, unsigned cp, fg_glyph_t *g) {
+    if (!p->fonts || cp <= 32) return 0;
+    return fg_glyph(p->fonts, cp, p->size_px, g) == 1;
+}
+
+/* Paint row R of screen S. */
+static void mc_paint_row(mc_paint *p, const vt_screen *s, int r) {
+    int c, y0 = r * p->cell_h;
+    mc_paint_fill(p, 0, y0, p->w, p->cell_h, p->bg);
+    for (c = 0; c < p->cols; c++) {
+        const vt_cell *cell = vt_screen_cell(s, r, c);
+        uint32_t fg, bg, t;
+        int x0 = c * p->cell_w, span;
+        fg_glyph_t g;
+        if (!cell || cell->width == 0) continue;            /* right half of a wide cell */
+        span = cell->width == 2 ? 2 * p->cell_w : p->cell_w;
+        fg = mc_paint_resolve(cell->fg, p->fg, p->ansi, (cell->attr & VT_ATTR_BOLD) != 0);
+        bg = mc_paint_resolve(cell->bg, p->bg, p->ansi, 0);
+        if (cell->attr & VT_ATTR_INVERSE) { t = fg; fg = bg; bg = t; }
+        if (cell->attr & VT_ATTR_DIM) fg = mc_paint_mix(fg, bg, 0.55f);
+        if (bg != p->bg) mc_paint_fill(p, x0, y0, span, p->cell_h, bg);
+        if (cell->cp && !(cell->attr & VT_ATTR_HIDDEN) && mc_paint_glyph_of(p, cell->cp, &g))
+            mc_paint_glyph(p, &g, x0, y0, span, fg, (cell->attr & VT_ATTR_ITALIC) ? 21 : 0);
+        if (cell->attr & VT_ATTR_UNDERLINE) mc_paint_fill(p, x0, y0 + p->cell_h - 2, span, 1, fg);
+    }
+}
+
+/* Block cursor over (ROW, COL) with the cell's glyph in the background colour. */
+static void mc_paint_cursor(mc_paint *p, const vt_screen *s, int row, int col) {
+    const vt_cell *cell = vt_screen_cell(s, row, col);
+    int span = cell && cell->width == 2 ? 2 * p->cell_w : p->cell_w;
+    fg_glyph_t g;
+    mc_paint_fill(p, col * p->cell_w, row * p->cell_h, span, p->cell_h, p->cursor);
+    if (cell && cell->cp && mc_paint_glyph_of(p, cell->cp, &g))
+        mc_paint_glyph(p, &g, col * p->cell_w, row * p->cell_h, span, p->bg, 0);
+}
+
+/* Bring the framebuffer up to date with S (sized with mc_paint_size first). Rows painted. */
+int mc_paint_screen(mc_paint *p, vt_screen *s) {
+    int r, n = 0, cr, cc, vis, show, moved;
+    if (!p->px) return 0;
+    vt_screen_cursor(s, &cr, &cc, &vis);
+    if (cc >= p->cols) cc = p->cols - 1;
+    show = vis && cr >= 0 && cr < p->rows;
+    moved = show != p->cur_shown || cr != p->cur_row || cc != p->cur_col;
+    for (r = 0; r < p->rows; r++) {
+        int cursor_row = moved && ((p->cur_shown && r == p->cur_row) || (show && r == cr));
+        if (p->full || vt_screen_dirty(s, r) || cursor_row) {
+            mc_paint_row(p, s, r);
+            n++;
+            if (show && r == cr) mc_paint_cursor(p, s, cr, cc);
+        }
+    }
+    p->cur_shown = show;
+    p->cur_row = cr;
+    p->cur_col = cc;
+    p->full = 0;
+    vt_screen_clear_dirty(s);
+    p->rows_painted += n;
+    p->frames++;
+    return n;
+}
