@@ -43,7 +43,7 @@ static const char *mc_help_more =
     "  ... wait-tab-exit --target TAB [--timeout-ms N]\n"
     "  minicon mux ... list-windows [-F FMT] | list-panes [-F FMT]\n"
     "              | send-keys -t WINDOW [-l] KEY... | capture-pane -t WINDOW -p\n"
-    "              | kill-window -t WINDOW\n"
+    "              | select-window -t WINDOW | new-window [-t PARENT] | kill-window -t WINDOW\n"
     "\n"
     "Keys use names such as Enter, Escape, Tab, Up, F1 or modifiers such as Ctrl+C.\n"
     "\n"
@@ -70,6 +70,14 @@ int main(int argc, char **argv) {
     char **prog = 0;
     int i, rows = 0, cols = 0;
     mc_config cfg;
+    /* Rust answers `cli list-commands` alone without a host: the catalogue of every verb. */
+    if (argc == 3 && !strcmp(argv[1], "cli") && !strcmp(argv[2], "list-commands")) {
+        fputs("attach-gui\ncancel-pointer\ncapture-pane\nclose-tab\nclose-window\ndetach-gui\nlist-commands\n"
+              "list-tabs\nnew-tab\nperf-stats\nreset-perf-stats\nresize-window\nscreenshot-pane\nselect-tab\n"
+              "send-keys\nsend-mouse\nsend-paste\nsend-text\nsend-ui-ime\nsend-ui-keys\nsend-ui-mouse\n"
+              "send-wheel\nui-snapshot\nwait-tab-exit\nwait-text\n\n", stdout);
+        return 0;
+    }
     if (argc > 1 && (!strcmp(argv[1], "cli") || !strcmp(argv[1], "mux")))
         return mc_client_run(argv[1], argc - 2, argv + 2);
     for (i = 1; i < argc; i++) {

@@ -472,13 +472,14 @@ static void mc_mux_format(mc_buf *o, const char *fmt, int ix, mc_tab *t) {
 
 static void mc_mux(mc_req *q) {
     const char *verb = q->at < q->argc ? q->argv[q->at++] : "";
-    const char *target = 0, *fmt = 0;
+    const char *target = 0, *fmt = 0, *name = 0;
     int literal = 0, print = 0, npos = 0, i;
     char *pos[64];
     mc_tab *t;
     for (i = q->at; i < q->argc; i++) {
         char *a = q->argv[i];
         if ((!strcmp(a, "-t") || !strcmp(a, "-F")) && i + 1 < q->argc) { if (a[1] == 't') target = q->argv[++i]; else fmt = q->argv[++i]; }
+        else if (!strcmp(a, "-n") && i + 1 < q->argc) name = q->argv[++i];
         else if (!strcmp(a, "-l")) literal = 1;
         else if (!strcmp(a, "-p")) print = 1;
         else if (npos < 64) pos[npos++] = a;
@@ -509,12 +510,36 @@ static void mc_mux(mc_req *q) {
         mc_buf_free(&text);
         return;
     }
+    if (!strcmp(verb, "select-window")) {
+        if (!target) { mc_fail(q, "mux", "select-window requires -t TARGET"); return; }
+        if (!(t = mc_mux_target(q, target))) return;
+        mc_host_select_tab(t->id);
+        mc_buf_fmt(q->out, "{\n  \"active\": \"@%d\"\n}\n", t->id);
+        return;
+    }
+    if (!strcmp(verb, "new-window")) {
+        /* Like Rust: -t names the new tab's parent (MiniCon tabs are a tree); -n is refused
+           because new-tab takes no name. */
+        char err[600];
+        int parent = 0, id;
+        if (name) {
+            mc_fail(q, "mux", "new-window -n \"%s\": MiniCon's `new-tab` takes no window name, and dropping "
+                    "the name silently would leave a script believing it had set one", name);
+            return;
+        }
+        if (target) { if (!(t = mc_mux_target(q, target))) return; parent = t->id; }
+        id = mc_host_new_tab(parent, mc_h.shell_argv, err, (int)sizeof err);
+        if (id < 0) { mc_fail(q, "mux", "%s", err); return; }
+        mc_buf_fmt(q->out, "{\n  \"id\": \"@%d\",\n  \"parent\": ", id);
+        if (parent) mc_buf_fmt(q->out, "\"@%d\"\n}\n", parent); else mc_buf_str(q->out, "null\n}\n");
+        return;
+    }
     if (!strcmp(verb, "kill-window") || !strcmp(verb, "kill-pane")) {
         if (!(t = mc_mux_target(q, target))) return;
         mc_host_close_tab(t->id);
         return;
     }
-    mc_fail(q, "mux", "unknown minicon mux command \"%s\" (list-windows, list-panes, send-keys, capture-pane, kill-window)", verb);
+    mc_fail(q, "mux", "unknown minicon mux command \"%s\" (list-windows, list-panes, select-window, new-window, kill-window, send-keys, capture-pane)", verb);
 }
 
 /* ---- connections ---- */

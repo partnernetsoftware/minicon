@@ -1,0 +1,31 @@
+# milestone: M1
+# T1.7: mux new-window [-t PARENT] and select-window -t TARGET (tmux index or @ID) reach the tab
+# tree like Rust's mux.rs; -n and a missing -t are refused; cli list-commands needs no host.
+# Expected values from Rust 0.2.26.
+run cli list-commands
+rc 0
+has attach-gui\ncancel-pointer\ncapture-pane\nclose-tab
+has ui-snapshot\nwait-tab-exit\nwait-text\n
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+run mux --control {ep} new-window
+rc 0
+has "id": "@2",\n  "parent": null
+run mux --control {ep} new-window -t @1
+rc 0
+has "id": "@3",\n  "parent": "@1"
+run mux --control {ep} list-windows -F "#{window_id} #{window_active}"
+rc 0
+has @1 \n@3 *\n@2 \n
+run mux --control {ep} select-window -t 0
+rc 0
+has "active": "@1"
+run mux --control {ep} select-window
+rc 2
+has select-window requires -t TARGET
+run mux --control {ep} new-window -n foo
+rc 2
+has takes no window name
+run mux --control {ep} list-windows -F "#{window_id} #{window_active}"
+has @1 *\n@3 \n@2 \n
