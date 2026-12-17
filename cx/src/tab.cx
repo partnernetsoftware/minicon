@@ -189,9 +189,12 @@ void mc_tab_row(mc_tab *t, int row, mc_buf *b) {
     for (c = 0; c < cols; c++) {
         const vt_cell *x = vt_screen_cell(t->scr, row, c);
         if (!x || x->width == 0) continue;
-        mc_tab_utf8(b, x->cp ? x->cp : ' ');
-        if (x->cp2) mc_tab_utf8(b, x->cp2);
-        if (x->cp) keep = b->n;
+        if (x->cp) {
+            char txt[32];   /* vt_cell_text: the base and its combining marks (G22) */
+            long n = vt_cell_text(t->scr, x, txt, (long)sizeof txt);
+            mc_buf_put(b, txt, n < (long)sizeof txt ? n : (long)sizeof txt - 1);
+            keep = b->n;
+        } else mc_buf_ch(b, ' ');
     }
     if (b->n > keep) { b->n = keep; if (b->p) b->p[b->n] = 0; }
     (void)start;

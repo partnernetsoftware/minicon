@@ -1,8 +1,3 @@
 # row	gap	what differs
-# G24: font_size is an exact tie between two shortest digit strings (-679171254851938.25: both .2 and .3
-# read back). Rust's f64 Display picks .3; the only cx shortest-digits writer is pkgs/json's, which follows
-# JavaScript (Number::toString, even digit: .2) and is not exported with another tie rule or a
-# no-exponent layout. Not reachable from the preferences panel (font sizes are small halves).
-776	G24	-679171254851938.3 vs -679171254851938.2
-777	G24	-679171254851938.3 vs -679171254851938.2
-778	G24	-679171254851938.3 vs -679171254851938.2
+# Oracle rows the cx build does not write as Rust does yet, one row per open cx gap. Empty: G24 was
+# fixed by tx_dtoa_shortest (TX_TIE_UP) in cx-pkgs.

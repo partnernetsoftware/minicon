@@ -54,14 +54,15 @@ static long render(vt_screen *s, char *out, long cap) {
             const vt_cell *x = vt_screen_cell(s, r, c);
             long n;
             if (!x || x->width == 0) continue;
-            n = put_utf8(out + w, cap - 2 - w, x->cp ? x->cp : ' ');
-            if (n < 0) { out[start] = 0; return start; }
-            w += n;
-            if (x->cp2) {
-                n = put_utf8(out + w, cap - 2 - w, x->cp2);
+            if (x->cp) {
+                /* vt_cell_text: the base and every combining mark (G22) */
+                n = vt_cell_text(s, x, out + w, cap - 2 - w);
+                if (n >= cap - 2 - w) { out[start] = 0; return start; }
+            } else {
+                n = put_utf8(out + w, cap - 2 - w, ' ');
                 if (n < 0) { out[start] = 0; return start; }
-                w += n;
             }
+            w += n;
             if (x->cp) keep = w;
         }
         w = keep;

@@ -19,6 +19,7 @@
 #pragma cx use mc.buf
 #pragma cx use json.json
 #pragma cx use text.utf8
+#pragma cx use text.num
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use mem.heap
@@ -146,43 +147,26 @@ int mc_parse_finite_decimal(const char *s, long n, double *out) {
     return 1;
 }
 
-/* Rust's `{}` of a finite f64: the shortest digits that read back (taken from pkgs/json's
-   writer), laid out without an exponent; -0 is "-0". */
+/* Rust's `{}` of a finite f64: the shortest digits that read back, an exact tie rounded up as Rust
+   does (tx_dtoa_shortest TX_TIE_UP, gap G24), laid out without an exponent; -0 is "-0". */
 void mc_fmt_f64(mc_buf *b, double v) {
-    unsigned char t[64];
-    char dg[40];
-    long n, i, nd = 0, x = 0, kpos;
-    int neg = 0, xneg = 0;
-    js_val *num;
+    char dg[32];
+    int point = 0, nd, i;
     if (v == 0.0) { mc_buf_str(b, 1.0 / v < 0 ? "-0" : "0"); return; }
-    num = js_mk_num(v);
-    n = num ? js_emit(num, t, (long)sizeof t) : -1;
-    js_free(num);
-    if (n <= 0) { b->oom = 1; return; }
-    for (i = 0; i < n && t[i] != 'e'; i++) ;
-    if (i == n) { mc_buf_put(b, t, n); return; }
-    /* d[.ddd]e(+|-)N from the JavaScript form: rebuild it as plain decimal. */
-    for (i = 0; i < n && t[i] != 'e'; i++) {
-        if (t[i] == '-') neg = 1;
-        else if (mc_isdig((char)t[i]) && nd < (long)sizeof dg) dg[nd++] = (char)t[i];
-    }
-    i++;
-    if (i < n && (t[i] == '-' || t[i] == '+')) { xneg = t[i] == '-'; i++; }
-    while (i < n) x = x * 10 + (t[i++] - '0');
-    if (xneg) x = -x;
-    kpos = x + 1;   /* digits before the decimal point */
-    if (neg) mc_buf_ch(b, '-');
-    if (kpos >= nd) {
+    nd = tx_dtoa_shortest(v, dg, (int)sizeof dg, &point, TX_TIE_UP);   /* |v| = 0.DG x 10^point */
+    if (nd <= 0) { b->oom = 1; return; }
+    if (v < 0) mc_buf_ch(b, '-');
+    if (point >= nd) {
         mc_buf_put(b, dg, nd);
-        for (i = nd; i < kpos; i++) mc_buf_ch(b, '0');
-    } else if (kpos <= 0) {
+        for (i = nd; i < point; i++) mc_buf_ch(b, '0');
+    } else if (point <= 0) {
         mc_buf_str(b, "0.");
-        for (i = kpos; i < 0; i++) mc_buf_ch(b, '0');
+        for (i = point; i < 0; i++) mc_buf_ch(b, '0');
         mc_buf_put(b, dg, nd);
     } else {
-        mc_buf_put(b, dg, kpos);
+        mc_buf_put(b, dg, point);
         mc_buf_ch(b, '.');
-        mc_buf_put(b, dg + kpos, nd - kpos);
+        mc_buf_put(b, dg + point, nd - point);
     }
 }
 
