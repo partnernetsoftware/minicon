@@ -1,0 +1,35 @@
+# M3 T3.4: send-ui-keys takes the typed-key path (Rust: injected keys route like physical ones).
+# Rust 0.2.26 measured: detached refuses; e c h o space Shift+x Enter types "echo x" and runs it
+# (sent_keys 7); an unknown key or modifier is refused before anything is sent.
+start --cols 80 --rows 24 -e /bin/bash --norc --noprofile
+cli send-ui-keys a
+rc 2
+has the window is detached; attach-gui first
+cli attach-gui
+rc 0
+has "attached": true
+cli send-ui-keys Bogus
+rc 2
+has unknown key "Bogus"
+cli send-ui-keys e Hyper+a
+rc 2
+has unknown key modifier "Hyper"
+cli send-ui-keys +
+rc 2
+has invalid key specification "+"
+cli send-ui-keys e c h o space Shift+x Enter
+rc 0
+has "sent_keys": 7
+# Line editing keys reach bash readline: "echo $((4*5))X" with a stray Z deleted by Left Backspace;
+# only the output line holds 20X. Ctrl+C interrupts the sleep.
+cli send-ui-keys e c h o space $ ( ( 4 * 5 ) ) Z X Left Backspace Enter
+rc 0
+cli capture-pane
+poll 5000 20X
+cli send-ui-keys s l e e p space 3 0 Enter
+sleep 400
+cli send-ui-keys Ctrl+c
+sleep 400
+cli send-ui-keys e c h o space K $ ( ( 1 ) ) I L L E D Enter
+cli capture-pane
+poll 5000 K1ILLED

@@ -74,6 +74,11 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
             --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
             --dir "$RUNNER_TEMP/parity-cx" cx/tests/parity/cases/*.case cx/tests/parity/cases-cx/*.case
+      - name: Window cases against Rust 0.2.26 (the corpus itself, under Xvfb)
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-0.2.26-linux-x86_64/minicon" \
+            --wrap xvfb-run --wrap -a --dir "$RUNNER_TEMP/parity-gui-rust" cx/tests/parity/cases-gui/*.case
       - name: Window cases against the cx build (M3, X11 under Xvfb)
         run: |
           xvfb-run -a "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \

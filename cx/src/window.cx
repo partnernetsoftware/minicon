@@ -247,3 +247,68 @@ int mc_window_key_bytes(const gu_event *e, int app_cursor, mc_buf *b) {
     b->n = at;   /* a lone modifier or an unknown key: drop the ESC that Alt queued */
     return 0;
 }
+
+/* send-ui-keys KEY as a KEY_DOWN event (Rust parse_control_key_modifiers + NamedKey::from_name):
+   MOD+...+KEY with ctrl/control, alt, shift, cmd/command/meta; KEY a name or one character.
+   0, or -EINVAL with Rust's message in ERR. */
+int mc_window_parse_key(const char *spec, gu_event *e, char *err, int errcap) {
+    static const struct { const char *n; int k; } names[] = {
+        {"enter", GU_KEY_ENTER}, {"return", GU_KEY_ENTER}, {"escape", GU_KEY_ESCAPE}, {"esc", GU_KEY_ESCAPE},
+        {"tab", GU_KEY_TAB}, {"space", ' '}, {"backspace", GU_KEY_BACKSPACE}, {"delete", GU_KEY_DELETE},
+        {"del", GU_KEY_DELETE}, {"insert", GU_KEY_INSERT}, {"ins", GU_KEY_INSERT}, {"home", GU_KEY_HOME},
+        {"end", GU_KEY_END}, {"pageup", GU_KEY_PAGE_UP}, {"pagedown", GU_KEY_PAGE_DOWN},
+        {"up", GU_KEY_UP}, {"arrowup", GU_KEY_UP}, {"down", GU_KEY_DOWN}, {"arrowdown", GU_KEY_DOWN},
+        {"left", GU_KEY_LEFT}, {"arrowleft", GU_KEY_LEFT}, {"right", GU_KEY_RIGHT}, {"arrowright", GU_KEY_RIGHT},
+        {0, 0}
+    };
+    const char *name = spec, *plus;
+    int i;
+    memset(e, 0, sizeof *e);
+    e->type = GU_EV_KEY_DOWN;
+    if (!*spec || spec[strlen(spec) - 1] == '+') {   /* Rust splits on '+': a trailing one leaves no key */
+        snprintf(err, (size_t)errcap, "invalid key specification \"%s\"", spec);
+        return -EINVAL;
+    }
+    while ((plus = strchr(name, '+')) && plus[1]) {
+        char m[16];
+        int n = (int)(plus - name);
+        if (n >= (int)sizeof m) n = (int)sizeof m - 1;
+        for (i = 0; i < n; i++) m[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+        m[n] = 0;
+        if (!strcmp(m, "ctrl") || !strcmp(m, "control")) e->mods |= GU_MOD_CTRL;
+        else if (!strcmp(m, "alt")) e->mods |= GU_MOD_ALT;
+        else if (!strcmp(m, "shift")) e->mods |= GU_MOD_SHIFT;
+        else if (!strcmp(m, "cmd") || !strcmp(m, "command") || !strcmp(m, "meta")) e->mods |= GU_MOD_SUPER;
+        else { snprintf(err, (size_t)errcap, "unknown key modifier \"%.*s\"", (int)(plus - name), name); return -EINVAL; }
+        name = plus + 1;
+    }
+    if (!*name) { snprintf(err, (size_t)errcap, "invalid key specification \"%s\"", spec); return -EINVAL; }
+    for (i = 0; names[i].n; i++) {
+        const char *a = names[i].n, *b = name;
+        while (*a && *b && (*b >= 'A' && *b <= 'Z' ? *b + 32 : *b) == *a) { a++; b++; }
+        if (!*a && !*b) {
+            e->key = names[i].k;
+            e->cp = names[i].k == ' ' ? ' ' : 0;
+            return 0;
+        }
+    }
+    if ((name[0] == 'f' || name[0] == 'F') && name[1] >= '1' && name[1] <= '9') {
+        int n = atoi(name + 1);
+        char buf[8];
+        snprintf(buf, sizeof buf, "%d", n);
+        if (n >= 1 && n <= 12 && !strcmp(buf, name + 1)) { e->key = GU_KEY_F1 + n - 1; return 0; }
+    }
+    {
+        /* one character (UTF-8) */
+        const unsigned char *u = (const unsigned char *)name;
+        unsigned cp;
+        int len = u[0] < 0x80 ? 1 : u[0] < 0xE0 ? 2 : u[0] < 0xF0 ? 3 : 4;
+        if ((int)strlen(name) != len) { snprintf(err, (size_t)errcap, "unknown key \"%s\"", name); return -EINVAL; }
+        cp = len == 1 ? u[0] : len == 2 ? (unsigned)(u[0] & 31) << 6 | (u[1] & 63)
+           : len == 3 ? (unsigned)(u[0] & 15) << 12 | (unsigned)(u[1] & 63) << 6 | (u[2] & 63)
+           : (unsigned)(u[0] & 7) << 18 | (unsigned)(u[1] & 63) << 12 | (unsigned)(u[2] & 63) << 6 | (u[3] & 63);
+        e->cp = (e->mods & GU_MOD_SUPER) ? 0 : (int)cp;
+        e->key = cp >= 'A' && cp <= 'Z' ? (int)cp + 32 : (int)cp;
+    }
+    return 0;
+}

@@ -294,7 +294,7 @@ static const char *mc_cli_usage =
 
 static const char *mc_cli_windowed[] = {
     "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer",
-    "send-ui-ime", "send-ui-keys", "send-ui-mouse", "send-mouse", "send-wheel", 0
+    "send-ui-ime", "send-ui-mouse", "send-mouse", "send-wheel", 0
 };
 
 /* Options shared by the cli verbs: --target, --timeout-ms, --parent, --file, --max-bytes,
@@ -412,6 +412,24 @@ static int mc_cli(mc_req *q, mc_conn *c) {
     if (!strcmp(verb, "detach-gui")) {
         mc_window_detach(&mc_h.win);
         mc_buf_str(q->out, "{\n  \"attached\": false\n}\n");
+        return 1;
+    }
+    if (!strcmp(verb, "send-ui-keys")) {
+        /* Injected keys take the path typed keys take: the window's key encoding, then the active
+           tab. Every KEY is checked before any is sent (Rust: all or nothing). */
+        static gu_event ev[64];
+        char why[160];
+        mc_buf b = {0};
+        if (!mc_window_attached(&mc_h.win)) { mc_fail(q, "cli", "the window is detached; attach-gui first"); return 1; }
+        if (!o.npos) { mc_fail(q, "cli", "send-ui-keys requires at least one KEY"); return 1; }
+        for (i = 0; i < o.npos; i++)
+            if (mc_window_parse_key(o.pos[i], &ev[i], why, (int)sizeof why) < 0) { mc_fail(q, "cli", "%s", why); return 1; }
+        t = mc_host_tab(mc_h.active);
+        for (i = 0; i < o.npos && t; i++)
+            mc_window_key_bytes(&ev[i], vt_screen_mode(t->scr, VT_MODE_APP_CURSOR), &b);
+        if (t && b.n) mc_tab_send(t, b.p, b.n);
+        mc_buf_free(&b);
+        mc_buf_fmt(q->out, "{\n  \"sent_keys\": %d\n}\n", o.npos);
         return 1;
     }
     if (!strcmp(verb, "screenshot-pane")) {

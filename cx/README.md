@@ -64,7 +64,8 @@ traces as KNOWN. Window (M3, X11 only so far): `attach-gui` opens it when a disp
 `resize-window --width/--height` takes pixels with a window, `--cols/--rows` always. Keys typed in
 the window go to the active tab. Fonts: `MINICON_FONT`, then DejaVu Sans Mono and the usual
 system paths. Window cases: `xvfb-run -a cx.com cx/tests/parity.cx -- --bin B cx/tests/parity/cases-gui/*.case`.
-`send-ui-*`, `send-mouse`, `send-wheel`, `ui-snapshot` and `perf-stats` still refuse.
+`send-ui-keys` injects keys on the typed-key path; `send-ui-mouse`, `send-ui-ime`, `send-mouse`,
+`send-wheel`, `ui-snapshot` and `perf-stats` still refuse.
 Tabs open their pty slave with `sy_pty_slave` (O_NOCTTY, G23), so a host started as a session
 leader (`setsid minicon ...`) keeps no controlling terminal.
 
