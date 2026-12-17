@@ -12,3 +12,7 @@
 #
 # `text=auto` leaves binary files (assets, the six native payloads) untouched.
 * text=auto eol=lf
+
+# Raw PTY byte traces and their screen dumps must stay byte-exact.
+cx/tests/vt/traces/*.raw -text
+cx/tests/vt/expected/*.txt -text
