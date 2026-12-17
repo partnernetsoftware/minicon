@@ -13,7 +13,7 @@
 #pragma cx use vt.screen
 #pragma cx use mc.buf
 
-enum { MC_TAB_SCROLLBACK = 10000, MC_TAB_READ = 65536 };
+enum { MC_TAB_SCROLLBACK = 4000, MC_TAB_READ = 65536 };  /* SCROLLBACK lines as Rust src/main.rs (4000) */
 
 typedef struct {
     int used;
