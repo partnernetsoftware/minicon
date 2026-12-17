@@ -1,3 +1,6 @@
 CXROOT1
 # P rows resolve in CX_PKGS (a cx-pkgs checkout at the commit in cx.lock.tsv).
 P	sys	std/sys
+P	mem	std/mem
+P	vt	pkgs/vt
+P	textx	pkgs/textx

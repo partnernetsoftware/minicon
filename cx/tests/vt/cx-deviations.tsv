@@ -1,0 +1,6 @@
+# name	reason
+# Traces where Rust MiniCon 0.2.26 is wrong and the cx build follows xterm.
+# The cx run compares against expected-cx/NAME.txt instead of expected/NAME.txt.
+tabs	Rust ignores TBC (CSI 3 g) and HTS (ESC H); xterm clears and sets tab stops
+save_restore_cursor	Rust ignores SCOSC/SCORC (CSI s, CSI u); xterm saves and restores the cursor
+box_drawing	Rust ignores the DEC special graphics charset (ESC ( 0); xterm draws box lines

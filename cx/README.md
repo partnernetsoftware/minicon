@@ -25,6 +25,9 @@ Rules for this directory:
 | `tests/parity/cases-win/*.case` | Windows twins using `cmd.exe` (`s05`-`s08` run unchanged on Windows) |
 | `tests/parity-cases.tsv` | every Rust product test, its first cx milestone and its ported case |
 | `tests/vt/traces.tsv`, `traces/*.raw`, `expected/*.txt` | VT trace corpus: raw PTY bytes (32 synthetic escape-family traces, 7 recorded real programs) and the Rust 0.2.26 `capture-pane` dump of each |
+| `tests/vt-replay.cx` | M1 T1.1: replays the same corpus through cx-pkgs `pkgs/vt` (no MiniCon binary) and compares screens |
+| `tests/vt/cx-deviations.tsv`, `expected-cx/*.txt` | traces where Rust 0.2.26 is wrong and the cx build follows xterm; the replay compares these against `expected-cx/` |
+| `tests/vt/known-gaps.tsv` | traces the cx build cannot match yet, each naming the cx-pkgs gap; KNOWN when still different, FIXED (fails) once they match |
 | `bench/baseline.tsv` | Rust 0.2.26 RSS / flood / resize numbers the cx build is reported against |
 
 ## Run the parity driver
@@ -40,6 +43,8 @@ cx.com cx/tests/parity.cx -- --bin <minicon binary> \
 VT corpus: add `--vt cx/tests/vt` (and `--record` to rewrite `expected/` from a
 build; record only from the Rust build). Each trace is the tab's only program
 (`/bin/cat` of the raw file) and its final screen is compared byte for byte.
+
+cx build of the screen model: `cx.com cx/tests/vt-replay.cx -- cx/tests/vt [NAME...]`.
 
 `--wrap` prefixes the host start (Linux CI needs a display for GUI-tagged cases).
 Exit 0 means every case passed. CI: `.github/workflows/cx-parity.yml`.

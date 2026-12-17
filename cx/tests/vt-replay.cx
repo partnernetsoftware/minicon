@@ -1,0 +1,162 @@
+/* cx/tests/vt-replay.cx: replay the VT trace corpus through pkgs/vt (plan T1.1).
+ *
+ * For every row of DIR/traces.tsv, feed DIR/traces/NAME.raw into a vt_screen of the listed size
+ * and render the visible rows the way `minicon cli capture-pane` does (cells never written are
+ * cut from the end of each row, written spaces are kept, then a newline). Compare with
+ * DIR/expected/NAME.txt, the Rust 0.2.26 dump, or DIR/expected-cx/NAME.txt for traces listed in
+ * DIR/cx-deviations.tsv (Rust is wrong there and cx follows xterm). Traces in
+ * DIR/known-gaps.tsv print KNOWN when they differ and FIXED (a failure) when they match.
+ *
+ * Usage: cx.com cx/tests/vt-replay.cx -- DIR [NAME...]
+ * Prints "VTCX <name> PASS|FAIL|KNOWN|FIXED" and "VTCX failed=N passed=M known=K";
+ * exit 0 iff N == 0.
+ */
+#pragma cx use vt.screen
+
+enum { OUTCAP = 1 << 20 };
+
+static char *slurp(const char *path, long *len) {
+    FILE *f = fopen(path, "rb");
+    char *b;
+    long n;
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    b = malloc(n + 1);
+    if (b && fread(b, 1, n, f) != (size_t)n) { free(b); b = 0; }
+    fclose(f);
+    if (b) { b[n] = 0; if (len) *len = n; }
+    return b;
+}
+
+static long put_utf8(char *o, long room, unsigned cp) {
+    if (cp < 0x80) { if (room < 1) return -1; o[0] = (char)cp; return 1; }
+    if (cp < 0x800) { if (room < 2) return -1; o[0] = (char)(0xC0 | cp >> 6); o[1] = (char)(0x80 | (cp & 63)); return 2; }
+    if (cp < 0x10000) {
+        if (room < 3) return -1;
+        o[0] = (char)(0xE0 | cp >> 12); o[1] = (char)(0x80 | (cp >> 6 & 63)); o[2] = (char)(0x80 | (cp & 63));
+        return 3;
+    }
+    if (room < 4) return -1;
+    o[0] = (char)(0xF0 | cp >> 18); o[1] = (char)(0x80 | (cp >> 12 & 63));
+    o[2] = (char)(0x80 | (cp >> 6 & 63)); o[3] = (char)(0x80 | (cp & 63));
+    return 4;
+}
+
+/* Render the visible rows of S into OUT; returns the length. Like Rust
+   capture-pane: cells never written (cp 0) at the end of a row are dropped,
+   written spaces are kept. */
+static long render(vt_screen *s, char *out, long cap) {
+    long w = 0;
+    int r, c, rows = vt_screen_rows(s), cols = vt_screen_cols(s);
+    for (r = 0; r < rows; r++) {
+        long start = w, keep = w;
+        for (c = 0; c < cols; c++) {
+            const vt_cell *x = vt_screen_cell(s, r, c);
+            long n;
+            if (!x || x->width == 0) continue;
+            n = put_utf8(out + w, cap - 2 - w, x->cp ? x->cp : ' ');
+            if (n < 0) { out[start] = 0; return start; }
+            w += n;
+            if (x->cp2) {
+                n = put_utf8(out + w, cap - 2 - w, x->cp2);
+                if (n < 0) { out[start] = 0; return start; }
+                w += n;
+            }
+            if (x->cp) keep = w;
+        }
+        w = keep;
+        out[w++] = '\n';
+    }
+    out[w] = 0;
+    return w;
+}
+
+/* 1-based row of the first difference between A and B, or 0 when equal. */
+static int first_diff_row(const char *a, const char *b) {
+    int row = 1;
+    while (*a && *a == *b) { if (*a == '\n') row++; a++; b++; }
+    return *a == *b ? 0 : row;
+}
+
+static int selected(const char *name, int argc, char **argv, int first) {
+    int i;
+    if (first >= argc) return 1;
+    for (i = first; i < argc; i++) if (!strcmp(argv[i], name)) return 1;
+    return 0;
+}
+
+/* 1 when NAME is the first field of a non-comment row of DIR/FILE. */
+static int listed(const char *dir, const char *file, const char *name) {
+    char path[1024], line[1024];
+    size_t n = strlen(name);
+    int hit = 0;
+    FILE *f;
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    f = fopen(path, "r");
+    if (!f) return 0;
+    while (!hit && fgets(line, sizeof line, f))
+        if (line[0] != '#' && !strncmp(line, name, n) && (line[n] == '\t' || line[n] == '\n')) hit = 1;
+    fclose(f);
+    return hit;
+}
+
+int main(int argc, char **argv) {
+    static char out[OUTCAP];
+    char man[1024], line[1024], path[1024];
+    const char *dir = 0;
+    int i, first = argc, failed = 0, passed = 0, known = 0;
+    FILE *f;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!dir) { dir = argv[i]; first = i + 1; continue; }
+    }
+    if (!dir) { fprintf(stderr, "usage: vt-replay.cx -- DIR [NAME...]\n"); return 2; }
+    snprintf(man, sizeof man, "%s/traces.tsv", dir);
+    f = fopen(man, "r");
+    if (!f) { fprintf(stderr, "cannot open %s\n", man); return 2; }
+    while (fgets(line, sizeof line, f)) {
+        char *name, *cols, *rows, *raw, *want;
+        long rawn = 0;
+        vt_screen *s;
+        int row, gap;
+        if (line[0] == '#' || line[0] == '\n') continue;
+        name = strtok(line, "\t\n"); cols = strtok(0, "\t\n"); rows = strtok(0, "\t\n");
+        if (!name || !cols || !rows || !selected(name, argc, argv, first)) continue;
+        snprintf(path, sizeof path, "%s/traces/%s.raw", dir, name);
+        raw = slurp(path, &rawn);
+        gap = listed(dir, "known-gaps.tsv", name);
+        snprintf(path, sizeof path, "%s/%s/%s.txt", dir,
+                 listed(dir, "cx-deviations.tsv", name) ? "expected-cx" : "expected", name);
+        want = slurp(path, 0);
+        s = vt_screen_new(atoi(rows), atoi(cols), 10000);
+        if (!raw || !want || !s) {
+            printf("VTCX %s FAIL setup raw=%d want=%d screen=%d\n", name, !!raw, !!want, !!s);
+            failed++;
+        } else {
+            vt_screen_feed(s, raw, rawn);
+            render(s, out, OUTCAP);
+            row = first_diff_row(want, out);
+            if (!row && gap) {
+                printf("VTCX %s FIXED: remove it from known-gaps.tsv\n", name);
+                failed++;
+            } else if (!row) {
+                printf("VTCX %s PASS\n", name);
+                passed++;
+            } else {
+                const char *a = want, *b = out;
+                int k;
+                for (k = 1; k < row; k++) { a = strchr(a, '\n') + 1; b = strchr(b, '\n') ? strchr(b, '\n') + 1 : b + strlen(b); }
+                printf("VTCX %s %s row %d\n  want: %.*s\n  cx:   %.*s\n", name, gap ? "KNOWN" : "FAIL", row,
+                       (int)(strchr(a, '\n') ? strchr(a, '\n') - a : (long)strlen(a)), a,
+                       (int)(strchr(b, '\n') ? strchr(b, '\n') - b : (long)strlen(b)), b);
+                if (gap) known++; else failed++;
+            }
+        }
+        if (s) vt_screen_free(s);
+        free(raw); free(want);
+        fflush(stdout);
+    }
+    fclose(f);
+    printf("VTCX failed=%d passed=%d known=%d\n", failed, passed, known);
+    return failed != 0;
+}

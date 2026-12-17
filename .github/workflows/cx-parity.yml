@@ -1,7 +1,8 @@
 name: cx-parity
 
-# MiniCon cx rewrite (cx/): build the parity driver on six cells with the pinned
-# cx.com and run the ported cases against the released Rust MiniCon on Linux.
+# MiniCon cx rewrite (cx/): build the parity driver and the VT replay on six cells
+# with the pinned cx.com, run the ported cases against the released Rust MiniCon on
+# Linux, and replay the VT trace corpus through pkgs/vt.
 on:
   workflow_dispatch:
   push:
@@ -32,11 +33,14 @@ jobs:
           git init -q "$CX_PKGS"
           git -C "$CX_PKGS" fetch -q --depth 1 https://github.com/partnernetsoftware/cx-pkgs "$pkgs"
           git -C "$CX_PKGS" checkout -q FETCH_HEAD
-      - name: Build the driver for six cells
+      - name: Build the driver and the VT replay for six cells
         run: |
           for t in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64 win/arm64; do
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/parity.cx -o "$RUNNER_TEMP/parity-${t/\//-}"
+            "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/vt-replay.cx -o "$RUNNER_TEMP/vt-replay-${t/\//-}"
           done
+      - name: VT trace corpus through pkgs/vt (cx build, T1.1)
+        run: '"$RUNNER_TEMP/cx.com" cx/tests/vt-replay.cx -- cx/tests/vt'
       - name: Fetch released Rust MiniCon
         run: |
           gh release download v0.2.26 -R partnernetsoftware/minicon -p 'minicon-0.2.26-linux-x86_64.tar.gz' -D "$RUNNER_TEMP"

@@ -1,3 +1,4 @@
 # MiniCon cx build pin: the cx.com release and the cx-pkgs commit it builds against.
-cx	0.5.134
-cx-pkgs	d2069f396e08f480516f68597e4d10c300acbb39
+# cx-pkgs a3adeab is the pin of the cx v0.5.136 branch (G2 G7 G8 G20 G21); move cx to 0.5.136 once released.
+cx	0.5.135
+cx-pkgs	a3adeab7bccd32be3063df87b229744309cbb89c
