@@ -2,3 +2,4 @@
 # A child that cannot be spawned ends the host with exit 1 instead of hanging.
 wrun --no-activate --control {ep} -e definitely-not-a-real-program-minicon-test
 rc 1
+has definitely-not-a-real-program-minicon-test

@@ -23,6 +23,10 @@
  *   has TEXT             last cli output contains TEXT (rest of line, escapes decoded)
  *   lacks TEXT           last cli output does not contain TEXT
  *   poll MS TEXT         re-run the last cli/run/wrun every 100 ms until its output has TEXT
+ *   fast MS              the last cli/run/wrun finished within MS milliseconds
+ *   write PATH TEXT      create PATH holding TEXT (escapes decoded)
+ *   exists PATH          PATH exists
+ *   absent PATH          PATH does not exist
  *   sleep MS             pause
  *   stop                 close the host (close-window, then kill its process group)
  * Arguments split on blanks; "double quotes" group; escapes \r \n \t \e \\ \" \s (space).
@@ -43,6 +47,7 @@ static char g_out[OUTCAP];
 static int g_rc = -1;
 static char *g_last[MAXA];
 static int g_nlast;
+static long g_took;
 static int g_kind;   /* last command: 0 cli, 1 run, 2 wrun */
 static sy_child_t g_host;
 static int g_host_up;
@@ -118,7 +123,9 @@ static int run_kind(int kind, char **args, int n) {
     o.argv = av; o.flags = kind == 2 && g_nwrap ? 0 : SY_SPAWN_NO_PATH;
     o.in_fd = SY_STDIO_NULL; o.deadline_ms = 60000;
     memset(&st, 0, sizeof st);
+    g_took = sy_now_ms();
     r = sy_proc_run_capture(&o, g_out, OUTCAP, &cut, &st);
+    g_took = sy_now_ms() - g_took;
     if (r < 0) { snprintf(g_out, OUTCAP, "spawn failed %d", r); g_rc = -1; return -1; }
     g_rc = st.timed_out ? 124 : st.exited ? st.code : 128 + st.sig;
     return 0;
@@ -258,6 +265,31 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
                 sy_sleep_ms(100);
             }
             if (ok) break;
+        } else if (!strcmp(av[0], "fast")) {
+            if (n < 2 || g_took > atol(av[1])) {
+                snprintf(why, cap, "took %ld ms, limit %s", g_took, n < 2 ? "?" : av[1]);
+                ok = -1; break;
+            }
+        } else if (!strcmp(av[0], "write")) {
+            char *pth, *t;
+            FILE *w;
+            if (n < 2) { snprintf(why, cap, "write needs PATH"); ok = -1; break; }
+            pth = expand(av[1]);
+            t = expand(rest(rest(copy)));
+            w = fopen(pth, "wb");
+            if (!w || fwrite(t, 1, strlen(t), w) != strlen(t)) {
+                snprintf(why, cap, "cannot write %s", pth);
+                if (w) fclose(w);
+                ok = -1; break;
+            }
+            fclose(w);
+        } else if (!strcmp(av[0], "exists") || !strcmp(av[0], "absent")) {
+            char *pth = n > 1 ? expand(av[1]) : "";
+            int there = sy_exists(pth) > 0, want = av[0][0] == 'e';
+            if (there != want) {
+                snprintf(why, cap, "%s %s", want ? "missing" : "unexpected", pth);
+                ok = -1; break;
+            }
         } else if (!strcmp(av[0], "sleep")) {
             sy_sleep_ms(n > 1 ? atol(av[1]) : 0);
         } else if (!strcmp(av[0], "stop")) {

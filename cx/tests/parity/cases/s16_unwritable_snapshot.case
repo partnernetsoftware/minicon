@@ -1,0 +1,7 @@
+# Rust: an_unwritable_snapshot_path_does_not_disturb_the_running_session
+write {dir}/blocker not a directory
+start --cols 80 --rows 24 --emit-snapshot {dir}/blocker/snapshot.json -e /bin/sh
+cli send-text "echo SNAPSHOT_SURVIVOR_$((2*3))\r"
+cli capture-pane
+poll 5000 SNAPSHOT_SURVIVOR_6
+absent {dir}/blocker/snapshot.json

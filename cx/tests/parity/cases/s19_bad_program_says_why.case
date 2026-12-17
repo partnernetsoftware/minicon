@@ -1,0 +1,5 @@
+# Rust: a_host_whose_program_cannot_be_spawned_dies_and_says_why (Unix branch)
+wrun --no-activate --control {ep} -e minicon-no-such-program-for-this-test
+rc 1
+has minicon-no-such-program-for-this-test
+has not found

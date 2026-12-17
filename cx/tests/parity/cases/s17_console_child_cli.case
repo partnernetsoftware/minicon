@@ -1,0 +1,7 @@
+# Rust: ordinary_console_child_reaches_its_automatic_control_endpoint,
+#       console_child_minicon_command_uses_its_own_control_endpoint
+# A program inside a tab reaches its own host with no --control flag.
+start --cols 120 --rows 24 -e /bin/sh
+cli send-text "\"$MINICON_BIN\" cli list-tabs | grep -c child_alive | sed 's/^/CHILD_TABS_/'\r"
+cli capture-pane
+poll 8000 CHILD_TABS_1

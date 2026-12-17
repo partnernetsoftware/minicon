@@ -1,0 +1,5 @@
+# Rust: mux_falls_back_to_minicon_control_env_var_when_the_flag_is_omitted
+start --cols 120 --rows 24 -e /bin/sh
+cli send-text "\"$MINICON_BIN\" mux list-windows | sed 's/^/MUXROW_/'\r"
+cli capture-pane
+poll 8000 MUXROW_0:\s

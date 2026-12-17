@@ -1,0 +1,16 @@
+# milestone: M3 in Rust (new-tab needs an attached window)
+# Rust: mux_list_windows_renders_live_tabs_and_both_target_spellings_hit_one_tab,
+#       mux_list_panes_renders_pane_geometry_and_active_dead_flags
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+cli new-tab
+rc 0
+run mux --control {ep} list-windows -F #{window_index}|#{window_id}|#{window_active}
+rc 0
+poll 5000 1|@2|*
+has 0|@1|
+run mux --control {ep} list-panes -F "#{pane_id} #{pane_active} #{pane_dead}"
+rc 0
+has @1 0 0
+has @2 1 0

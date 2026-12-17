@@ -1,0 +1,18 @@
+# milestone: M3 in Rust (second tab needs an attached window)
+# Rust: sustained_long_output_keeps_control_and_sibling_responsive (reduced: no byte-rate gate)
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+cli new-tab
+rc 0
+cli send-text --target @1 "yes FLOODLINE | head -n 2000000; echo FLOOD_DONE_$((1+1))\r"
+sleep 300
+cli list-tabs
+rc 0
+fast 2000
+cli send-text --target @2 "echo SIBLING_$((3+4))\r"
+cli capture-pane --target @2
+poll 5000 SIBLING_7
+fast 2000
+cli capture-pane --target @1
+poll 60000 FLOOD_DONE_2

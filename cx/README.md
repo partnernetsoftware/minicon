@@ -50,6 +50,9 @@ One step per line; `#` starts a comment.
 | `rc N` / `rcnot N` | last exit code is / is not N |
 | `has TEXT` / `lacks TEXT` | last output contains / does not contain TEXT (rest of line) |
 | `poll MS TEXT` | re-run the last `cli`/`run`/`wrun` every 100 ms until its output has TEXT |
+| `fast MS` | the last command finished within MS milliseconds |
+| `write PATH TEXT` | create PATH holding TEXT |
+| `exists PATH` / `absent PATH` | PATH exists / does not exist |
 | `sleep MS` | pause |
 | `stop` | `close-window`, then kill the host's process group |
 
