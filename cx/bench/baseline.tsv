@@ -1,0 +1,14 @@
+# Rust MiniCon baseline for the cx rewrite (plan T0.5). One row per measurement.
+# Host: cloud container, Linux x86_64, 4 vCPU Xeon 2.1 GHz, Xvfb 1280x1024 display, 2026-12-17.
+# Binary: released minicon 0.2.26 linux-x86_64. Host started as
+#   xvfb-run -a minicon --headless --control unix:DIR/c.sock --cols 120 --rows 40 -e /bin/sh
+# RSS is VmRSS of the minicon process itself (not xvfb-run). Flood = in the tab:
+#   yes <72-char line> | head -c 100000000; echo MARKER  — timed from send-text until
+#   capture-pane shows MARKER (window attached), polled every 50 ms.
+# The cx build is measured the same way; numbers are reported, never gated.
+target	metric	value	unit	runs	note
+lnx-x86_64	rss_idle_detached	9344	KiB	1	one tab, 3 s after start, window detached
+lnx-x86_64	rss_idle_attached	13172	KiB	1	after attach-gui, 3 s settle
+lnx-x86_64	rss_after_flood	25412	KiB	1	after the 100 MB flood, 2 s settle (also VmHWM)
+lnx-x86_64	flood_100mb	6786	ms	3	median of 6977, 6651, 6786
+lnx-x86_64	resize_20_steps	95	ms	1	20 x cli resize-window --cols/--rows back to back
