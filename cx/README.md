@@ -67,3 +67,10 @@ Arguments split on blanks, `"..."` groups, escapes `\r \n \t \e \\ \" \s`.
 `{ep}` expands to the control endpoint and `{dir}` to the scratch directory.
 Every command runs under a 60 s deadline, so a hang fails the case.
 Before trusting a new case, break its expectation once and watch it fail.
+
+Rust host facts the cases depend on (0.2.26): on Linux `--headless` still needs a
+display (CI wraps it in `xvfb-run`) and `new-tab`/`wait-text` refuse until
+`attach-gui`; on Windows there is no detachable window (`attach-gui` refuses) and
+`--cols/--rows` are ignored. The control replay cache holds 1024 requests for
+10 minutes: a poller that sends more than that to one host locks it out, so keep
+`poll` loops short and use one host per case.

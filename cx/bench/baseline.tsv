@@ -12,3 +12,14 @@ lnx-x86_64	rss_idle_attached	13172	KiB	1	after attach-gui, 3 s settle
 lnx-x86_64	rss_after_flood	25412	KiB	1	after the 100 MB flood, 2 s settle (also VmHWM)
 lnx-x86_64	flood_100mb	6786	ms	3	median of 6977, 6651, 6786
 lnx-x86_64	resize_20_steps	95	ms	1	20 x cli resize-window --cols/--rows back to back
+# Windows x64: Windows Server 2022 (10.0.20348) VM, 4 logical Xeon (Skylake), 2026-12-17, Rust 0.2.26
+# windows-x86_64 zip, shell `cmd.exe /d /q /k`. Memory = minicon.exe process only, 3 s after
+# list-tabs answers. Windows has no detachable window (`attach-gui` refuses), so "attached"
+# means started without --headless. Flood = `type` of a 100,000,000-byte file of the same
+# 72-char lines; it did not finish within 180 s in any of 6 runs, so the row records the PTY
+# bytes the host drained in 180 s (perf-stats pty_drained_bytes, includes ConPTY re-render).
+win-x86_64	ws_idle_headless	20123648	B	3	WorkingSet64 median; private bytes median 6631424
+win-x86_64	ws_idle_window	19992576	B	3	WorkingSet64 median; private bytes median 6541312
+win-x86_64	ws_after_flood_180s	34779136	B	3	window runs; headless median 35786752; private about 20-21.5 MB
+win-x86_64	flood_drained_180s	77040404	B	3	window runs (76691892, 77040404, 77745940); headless 74532516, 65845172, 73027748; about 0.41 MB/s
+win-x86_64	resize_20_steps	1838	ms	3	window runs (1838, 1864, 1832); headless median 2125; includes one cli process spawn per call
