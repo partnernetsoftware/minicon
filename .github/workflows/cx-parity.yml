@@ -42,12 +42,14 @@ jobs:
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/check-keymap.cx -o "$RUNNER_TEMP/check-keymap-${t/\//-}"
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/check-composer.cx -o "$RUNNER_TEMP/check-composer-${t/\//-}"
             "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/check-config.cx -o "$RUNNER_TEMP/check-config-${t/\//-}"
+            "$RUNNER_TEMP/cx.com" -b "$t" cx/tests/check-workspace.cx -o "$RUNNER_TEMP/check-workspace-${t/\//-}"
           done
-      - name: Composer, keymap and preference-file tests (ported from Rust, T1.5/T1.6; config also diffed against the Rust oracle)
+      - name: Composer, keymap and preference-file and tab-tree tests (ported from Rust, T1.5/T1.6; config also diffed against the Rust oracle)
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/check-keymap.cx
           "$RUNNER_TEMP/cx.com" cx/tests/check-composer.cx
           "$RUNNER_TEMP/cx.com" cx/tests/check-config.cx
+          "$RUNNER_TEMP/cx.com" cx/tests/check-workspace.cx
       - name: VT trace corpus through pkgs/vt (cx build, T1.1)
         run: '"$RUNNER_TEMP/cx.com" cx/tests/vt-replay.cx -- cx/tests/vt'
       - name: Fetch released Rust MiniCon
@@ -105,6 +107,7 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/check-keymap.cx
           "$RUNNER_TEMP/cx.com" cx/tests/check-composer.cx
           "$RUNNER_TEMP/cx.com" cx/tests/check-config.cx
+          "$RUNNER_TEMP/cx.com" cx/tests/check-workspace.cx
       - name: Parity cases against the cx build
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \

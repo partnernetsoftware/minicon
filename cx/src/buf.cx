@@ -3,6 +3,7 @@
  * mc_buf owns heap memory; a failed allocation sets ->oom and later writes are dropped, so a
  * reply can be checked once at the end. */
 #pragma cx use text.fmt
+#pragma cx use text.utf8
 
 typedef struct {
     char *p;
@@ -78,3 +79,22 @@ void mc_buf_json(mc_buf *b, const char *s, long n) {
 }
 
 void mc_buf_jsonz(mc_buf *b, const char *s) { mc_buf_json(b, s, (long)strlen(s)); }
+
+/* Rust str::trim: the span of S[0..N) without leading and trailing Unicode White_Space, as
+   [*A, *Z). Bytes that are not UTF-8 count as content. */
+static int mc_is_uspace(unsigned cp) {
+    return (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F
+        || cp == 0x205F || cp == 0x3000;
+}
+void mc_trim_space(const char *s, long n, long *a, long *z) {
+    long pos = 0;
+    unsigned cp;
+    *a = -1; *z = 0;
+    while (pos < n) {
+        long at = pos;
+        if (tx_utf8_next(s, n, &pos, &cp) != 1) { cp = 0xFFFD; pos = at + 1; }
+        if (!mc_is_uspace(cp)) { if (*a < 0) *a = at; *z = pos; }
+    }
+    if (*a < 0) { *a = 0; *z = 0; }
+}

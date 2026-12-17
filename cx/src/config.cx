@@ -298,25 +298,13 @@ static int mc_cfg_term_ok(const mc_ostr *t) {
     return 1;
 }
 
-static int mc_is_uspace(unsigned cp) {
-    return (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680
-        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F
-        || cp == 0x205F || cp == 0x3000;
-}
-
 /* Rust normalize_proxy_option: trim (Unicode White_Space), then exactly http://HOST:PORT[/] with HOST
    in [A-Za-z0-9.-]+ and PORT a decimal 1..65535; the result is "http://host:port" with the host
    lower-cased and the port without leading zeros. 0 with OUT holding it, -1 when invalid. */
 int mc_proxy_normalize(const char *s, long n, mc_buf *out) {
-    long pos = 0, a = -1, z = 0, i, colon, hs, he;
-    unsigned cp;
+    long a, z, i, colon, hs, he;
     long port = 0;
-    while (pos < n) {
-        long at = pos;
-        if (tx_utf8_next(s, n, &pos, &cp) != 1) return -1;
-        if (!mc_is_uspace(cp)) { if (a < 0) a = at; z = pos; }
-    }
-    if (a < 0) return -1;
+    mc_trim_space(s, n, &a, &z);
     s += a; n = z - a;
     if (n > 2048 || n < 7 || memcmp(s, "http://", 7) != 0) return -1;
     hs = 7; he = n;

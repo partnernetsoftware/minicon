@@ -21,6 +21,7 @@ Rules for this directory:
 | `minicon.cx`, `src/*.cx` | the cx MiniCon. M1 so far: headless host (`src/host.cx`: poll loop, unix-socket control endpoint, cli and mux verbs), tabs on a pty with a pkgs/vt screen (`src/tab.cx`), the `cli`/`mux` client (`src/client.cx`), the internal control wire (`src/wire.cx`) |
 | `src/keymap.cx`, `src/composer.cx` | the input area's key table and editing rules (port of `minicon-core` keymap.rs / composer.rs); `tests/check-keymap.cx` (16) and `tests/check-composer.cx` (59) are the Rust unit tests 1:1 |
 | `src/config.cx` | the preferences file `minicon.json` (port of Rust `config_from_bytes` / `config_document` / `write_config_to` and the `minicon-core` config codec): `$MINICON_CONFIG_DIR` or `~/.config`, CLI flags over the file over 80x24, `term` becomes the child's TERM. `tests/check-config.cx` runs the 26 Rust tests and diffs 1547 inputs against what Rust writes (`tests/config/rust-oracle.tsv`, made by `tests/config/oracle/`); 3 rows are gap G24 (`tests/config/known-gaps.tsv`) |
+| `src/workspace.cx` | the tab tree: ids never reused, preorder rows with depths, children promoted on close, branch moves checked on a copy against a topology revision (port of Rust `workspace.rs`); `tests/check-workspace.cx` is its 17 Rust tests 1:1 |
 | `cx.lock.tsv` | cx.com version + cx-pkgs commit |
 | `cxroot.tsv` | module roots (`P` rows resolve in `CX_PKGS`) |
 | `tests/parity.cx` | parity driver: runs case scripts against any MiniCon binary through `minicon cli` |

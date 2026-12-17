@@ -1,0 +1,328 @@
+/* cx/tests/check-workspace.cx: the 17 unit tests of Rust src/workspace.rs (0.2.26), 1:1.
+ * Run from the repository root: cx.com cx/tests/check-workspace.cx -> "CHECK_WORKSPACE pass=17 total=17". */
+#pragma cx use mc.workspace
+
+static int ck_fail, ck_cases, ck_case_ok;
+static void ck_expect(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); ck_case_ok = 0; }
+}
+static void ck_begin(void) { ck_case_ok = 1; ck_cases++; }
+static void ck_end(void) { if (!ck_case_ok) ck_fail++; }
+
+static mc_workspace w;
+
+/* The ids in row order equal the N given (0-terminated list). */
+static int ck_order(const mc_tabid *want) {
+    int i;
+    for (i = 0; want[i]; i++) if (i >= w.n || w.nodes[i].id != want[i]) return 0;
+    return i == w.n;
+}
+static int ck_depths(const unsigned *want, int n) {
+    int i;
+    if (w.n != n) return 0;
+    for (i = 0; i < n; i++) if (w.depths[i] != want[i]) return 0;
+    return 1;
+}
+static mc_tabid ck_parent(mc_tabid id) { const mc_tabnode *t = mc_ws_node(&w, id); return t ? t->parent : 9999999; }
+static unsigned ck_depth_of(mc_tabid id) { return w.depths[mc_ws_index(&w, id)]; }
+
+int main(void) {
+    int i;
+
+    /* moving_a_branch_keeps_preorder_identity_and_active_session */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid first = mc_ws_add_root(&w, "first"), branch = mc_ws_add_child(&w, first, "branch");
+        mc_tabid leaf = mc_ws_add_child(&w, branch, "leaf"), peer = mc_ws_add_child(&w, first, "peer");
+        mc_tabid second = mc_ws_add_root(&w, "second"), browser = mc_ws_add_browser_root(&w);
+        mc_tabid o1[] = { first, peer, second, branch, leaf, browser, 0 }, o2[] = { second, branch, leaf, first, peer, browser, 0 };
+        unsigned d1[] = { 0, 1, 0, 1, 2, 0 }, d2[] = { 0, 1, 2, 0, 1, 0 }, d3[] = { 0, 0, 1, 0, 0, 1 };
+        ck_expect(mc_ws_set_active(&w, leaf), "set leaf active");
+        ck_expect(mc_ws_move_subtree(&w, branch, MC_PLACE_INTO, second, w.revision) == 1, "move into second");
+        ck_expect(ck_order(o1), "order after into");
+        ck_expect(ck_depths(d1, 6), "depths after into");
+        ck_expect(ck_parent(branch) == second && ck_parent(leaf) == branch, "parents after into");
+        ck_expect(w.active == leaf && mc_ws_browser_tab(&w) == browser, "active and browser kept");
+        ck_expect(mc_ws_move_subtree(&w, second, MC_PLACE_BEFORE, first, w.revision) == 1, "move before first");
+        ck_expect(ck_order(o2), "order after before");
+        ck_expect(ck_depths(d2, 6), "depths after before");
+        ck_expect(mc_ws_move_subtree(&w, branch, MC_PLACE_ROOT_TAIL, 0, w.revision) == 1, "move to root tail");
+        ck_expect(ck_parent(branch) == 0, "branch is a root");
+        ck_expect(ck_depths(d3, 6), "depths after root tail");
+        ck_expect(w.active == leaf, "active still leaf");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* refused_or_noop_branch_moves_are_atomic */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), child = mc_ws_add_child(&w, root, "child");
+        mc_tabid grandchild = mc_ws_add_child(&w, child, "grandchild"), browser = mc_ws_add_browser_root(&w);
+        mc_tabnode before[MC_WS_MAX_TABS];
+        unsigned depths[MC_WS_MAX_TABS];
+        mc_tabid active = w.active;
+        unsigned long long rev = w.revision;
+        int n = w.n;
+        struct { mc_tabid src; int place; mc_tabid target; int want; } cases[] = {
+            { root, MC_PLACE_INTO, grandchild, MC_MOVE_SELF_OR_DESCENDANT },
+            { child, MC_PLACE_BEFORE, child, MC_MOVE_SELF_OR_DESCENDANT },
+            { browser, MC_PLACE_INTO, root, MC_MOVE_BROWSER_NESTING },
+            { 999, MC_PLACE_ROOT_TAIL, 0, MC_MOVE_MISSING_SOURCE },
+            { root, MC_PLACE_AFTER, 999, MC_MOVE_MISSING_TARGET },
+        };
+        memcpy(before, w.nodes, sizeof before);
+        memcpy(depths, w.depths, sizeof depths);
+        for (i = 0; i < 5; i++) {
+            ck_expect(mc_ws_move_subtree(&w, cases[i].src, cases[i].place, cases[i].target, rev) == cases[i].want, "refusal kind");
+            ck_expect(w.n == n && memcmp(before, w.nodes, (size_t)n * sizeof(mc_tabnode)) == 0, "nodes unchanged");
+            ck_expect(memcmp(depths, w.depths, (size_t)n * sizeof(unsigned)) == 0, "depths unchanged");
+            ck_expect(w.active == active && w.revision == rev, "active and revision unchanged");
+        }
+        ck_expect(mc_ws_move_subtree(&w, browser, MC_PLACE_ROOT_TAIL, 0, rev) == 0, "browser to root tail is a no-op");
+        ck_expect(w.revision == rev, "no-op keeps revision");
+        ck_expect(mc_ws_move_subtree(&w, child, MC_PLACE_ROOT_TAIL, 0, rev - 1) == MC_MOVE_STALE, "stale");
+        ck_expect(memcmp(before, w.nodes, (size_t)n * sizeof(mc_tabnode)) == 0, "stale leaves nodes");
+        w.nodes[0].parent = grandchild;
+        ck_expect(mc_ws_move_subtree(&w, child, MC_PLACE_ROOT_TAIL, 0, rev) == MC_MOVE_MALFORMED_TREE, "malformed");
+        w.nodes[0].parent = 0;
+        ck_expect(mc_ws_preview_move(&w, root, MC_PLACE_INTO, grandchild, rev) == MC_MOVE_SELF_OR_DESCENDANT
+                  && mc_ws_preview_move(&w, browser, MC_PLACE_BEFORE, root, rev) == 1 && w.revision == rev
+                  && memcmp(before, w.nodes, (size_t)n * sizeof(mc_tabnode)) == 0, "preview answers without moving");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_parent_promotes_direct_children_and_keeps_them_live */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), parent = mc_ws_add_child(&w, root, "parent");
+        mc_tabid child = mc_ws_add_child(&w, parent, "child"), grandchild = mc_ws_add_child(&w, child, "grandchild");
+        unsigned d[] = { 0, 1, 2 };
+        ck_expect(mc_ws_close(&w, parent), "close parent");
+        ck_expect(ck_parent(child) == root && ck_parent(grandchild) == child, "promoted");
+        ck_expect(ck_depths(d, 3), "depths 0 1 2");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* browser_tabs_keep_distinct_root_identities_and_close_independently */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid terminal = mc_ws_add_root(&w, "terminal"), browser = mc_ws_add_browser_root(&w), second;
+        int browsers = 0;
+        ck_expect(mc_ws_node(&w, terminal)->kind == MC_TAB_TERMINAL && mc_ws_node(&w, browser)->kind == MC_TAB_BROWSER, "kinds");
+        ck_expect(ck_parent(browser) == 0 && w.active == browser && mc_ws_browser_tab(&w) == browser, "browser root active");
+        second = mc_ws_add_browser_root(&w);
+        ck_expect(second && second != browser && w.active == second, "second browser root");
+        for (i = 0; i < w.n; i++) browsers += w.nodes[i].kind == MC_TAB_BROWSER;
+        ck_expect(browsers == 2, "two browser tabs");
+        ck_expect(mc_ws_browser_tab(&w) == browser && mc_ws_active_browser_tab(&w) == second, "first and active browser");
+        mc_ws_close(&w, browser);
+        ck_expect(mc_ws_browser_tab(&w) == second && w.active == second, "after closing the first");
+        mc_ws_close(&w, second);
+        ck_expect(mc_ws_browser_tab(&w) == 0 && w.active == terminal, "after closing both");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* new_children_stay_inside_their_active_parents_branch */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid first = mc_ws_add_root(&w, "first"), existing = mc_ws_add_child(&w, first, "existing");
+        mc_tabid second = mc_ws_add_root(&w, "second"), nc, gc;
+        unsigned d1[] = { 0, 1, 1, 0 }, d2[] = { 0, 1, 2, 1, 0 };
+        ck_expect(mc_ws_set_active(&w, first), "activate first");
+        nc = mc_ws_add_child(&w, w.active, "new");
+        {
+            mc_tabid o[] = { first, existing, nc, second, 0 };
+            ck_expect(ck_parent(nc) == first && ck_order(o), "a child of the first root appears before the next root");
+        }
+        ck_expect(ck_depths(d1, 4), "depths 0 1 1 0");
+        ck_expect(mc_ws_set_active(&w, existing), "activate existing");
+        gc = mc_ws_add_child(&w, w.active, "grandchild");
+        {
+            mc_tabid o[] = { first, existing, gc, nc, second, 0 };
+            ck_expect(ck_parent(gc) == existing && ck_order(o), "a grandchild appears inside its parent's branch");
+        }
+        ck_expect(ck_depths(d2, 5), "depths 0 1 2 1 0");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_a_branch_promotes_every_child_and_rewrites_the_subtree_depths */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), branch = mc_ws_add_child(&w, root, "branch");
+        mc_tabid a = mc_ws_add_child(&w, branch, "a"), b = mc_ws_add_child(&w, branch, "b");
+        mc_tabid deep = mc_ws_add_child(&w, a, "a1");
+        ck_expect(ck_depth_of(deep) == 3, "before: root>branch>a>a1");
+        mc_ws_close(&w, branch);
+        ck_expect(ck_parent(a) == root && ck_parent(b) == root && ck_parent(deep) == a, "parents");
+        ck_expect(ck_depth_of(root) == 0 && ck_depth_of(a) == 1 && ck_depth_of(b) == 1 && ck_depth_of(deep) == 2, "depths");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_the_root_makes_its_children_roots */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), one = mc_ws_add_child(&w, root, "one");
+        mc_tabid two = mc_ws_add_child(&w, root, "two"), gc = mc_ws_add_child(&w, one, "one-a");
+        mc_ws_close(&w, root);
+        ck_expect(ck_parent(one) == 0 && ck_parent(two) == 0, "children are roots");
+        ck_expect(ck_depth_of(one) == 0 && ck_depth_of(two) == 0 && ck_depth_of(gc) == 1, "the subtree follows its root");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_a_deep_leaf_does_not_move_its_ancestors */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), middle = mc_ws_add_child(&w, root, "middle");
+        mc_tabid leaf = mc_ws_add_child(&w, middle, "leaf");
+        mc_ws_close(&w, leaf);
+        ck_expect(ck_depth_of(root) == 0 && ck_depth_of(middle) == 1 && w.n == 2, "ancestors unchanged");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_active_tab_selects_a_remaining_neighbor */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid first = mc_ws_add_root(&w, "first"), second = mc_ws_add_root(&w, "second");
+        mc_ws_close(&w, second);
+        ck_expect(w.active == first, "first is active");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_the_active_tab_picks_the_next_tab_then_the_previous */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid first = mc_ws_add_root(&w, "first"), second = mc_ws_add_root(&w, "second"), third = mc_ws_add_root(&w, "third");
+        ck_expect(mc_ws_set_active(&w, second) && mc_ws_close(&w, second), "close the middle");
+        ck_expect(w.active == third && w.n == 2, "the next tab in order takes the slot");
+        ck_expect(mc_ws_set_active(&w, third) && mc_ws_close(&w, third), "close the last");
+        ck_expect(w.active == first, "the previous tab is the new last");
+        ck_expect(mc_ws_set_active(&w, first) && mc_ws_close(&w, first), "close the only one");
+        ck_expect(w.active == 0 && w.n == 0, "an empty tree has no active tab");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* closing_a_background_tab_leaves_the_active_tab_alone */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid first = mc_ws_add_root(&w, "first"), second = mc_ws_add_root(&w, "second"), third = mc_ws_add_root(&w, "third");
+        ck_expect(mc_ws_set_active(&w, third), "activate third");
+        mc_ws_close(&w, first);
+        ck_expect(w.active == third, "a background close is inert");
+        mc_ws_close(&w, second);
+        ck_expect(w.active == third && w.n == 1, "still inert");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* creation_limits_fail_without_mutating_tree_or_active_tab */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        char t[32];
+        mc_tabid active;
+        int n;
+        for (i = 0; i < MC_WS_MAX_TABS; i++) {
+            snprintf(t, sizeof t, "tab %d", i);
+            ck_expect(mc_ws_add_root(&w, t) != 0, "room for the tab");
+        }
+        active = w.active;
+        ck_expect(mc_ws_add_root(&w, "overflow") == 0 && w.n == MC_WS_MAX_TABS && w.active == active, "the 257th is refused");
+        mc_ws_close(&w, active);
+        n = w.n; active = w.active;
+        w.next_id = ~0ULL;
+        ck_expect(mc_ws_add_root(&w, "exhausted") == 0 && w.n == n && w.active == active, "an exhausted counter is refused");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* the_last_usable_id_is_consumed_before_exhaustion */
+    ck_begin();
+    mc_ws_init(&w);
+    w.next_id = ~0ULL - 1;
+    {
+        mc_tabid last = mc_ws_add_root(&w, "last");
+        ck_expect(last == ~0ULL - 1, "the id below the ceiling is usable");
+        ck_expect(mc_ws_add_root(&w, "none left") == 0 && w.n == 1 && w.active == last, "then a refusal that changes nothing");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* a_closed_tabs_id_is_never_reused */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid first = mc_ws_add_root(&w, "first"), second = mc_ws_add_root(&w, "second"), third;
+        mc_ws_close(&w, first);
+        third = mc_ws_add_root(&w, "third");
+        ck_expect(third != first && third != second && third > second, "a closed id must not come back");
+        ck_expect(mc_ws_node(&w, first) == 0 && !strcmp(mc_ws_node(&w, third)->title, "third"), "the stale id stays unknown");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* an_ill_formed_tree_is_loud_in_debug_and_flat_in_release: the cx build takes the release path
+       (no debug assertion), so an orphan gives a flat tree, through close's recompute. */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), extra;
+        mc_ws_add_child(&w, root, "child");
+        extra = mc_ws_add_root(&w, "extra");
+        w.nodes[w.n].id = 500; w.nodes[w.n].parent = 999; w.nodes[w.n].title = 0; w.nodes[w.n].custom_title = 0;
+        w.depths[w.n] = 0; w.n++;
+        mc_ws_close(&w, extra);
+        for (i = 0; i < w.n; i++) ck_expect(w.depths[i] == 0, "flat");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* operations_on_an_unknown_id_are_no_ops */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "root"), before = w.active, unknown = 9999;
+        ck_expect(!mc_ws_set_active(&w, unknown) && w.active == before, "set_active refuses");
+        ck_expect(mc_ws_add_child(&w, unknown, "child") == 0 && w.n == 1, "a child needs a real parent");
+        ck_expect(!mc_ws_close(&w, unknown) && w.n == 1 && w.active == root && !mc_ws_node(&w, unknown), "close is a no-op");
+        ck_expect(!mc_ws_rename(&w, unknown, "renamed") && !mc_ws_node(&w, root)->custom_title, "rename is a no-op");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    /* rename_sets_and_clears_the_custom_label */
+    ck_begin();
+    mc_ws_init(&w);
+    {
+        mc_tabid root = mc_ws_add_root(&w, "terminal");
+        ck_expect(!mc_ws_node(&w, root)->custom_title, "no label at first");
+        ck_expect(mc_ws_rename(&w, root, "  deploy  ") && !strcmp(mc_ws_node(&w, root)->custom_title, "deploy"), "trimmed and stored");
+        ck_expect(!strcmp(mc_ws_node(&w, root)->title, "terminal"), "fallback title untouched");
+        ck_expect(mc_ws_rename(&w, root, "\xe3\x80\x80 ") && !mc_ws_node(&w, root)->custom_title, "a blank name clears it");
+    }
+    mc_ws_free(&w);
+    ck_end();
+
+    printf("CHECK_WORKSPACE pass=%d total=%d\n", ck_cases - ck_fail, ck_cases);
+    return ck_fail ? 1 : 0;
+}

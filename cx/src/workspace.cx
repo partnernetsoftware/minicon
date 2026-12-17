@@ -1,0 +1,247 @@
+/* cx/src/workspace.cx: the tab tree (plan T1.6; port of Rust src/workspace.rs and
+ * minicon-core tree::compute_tree_depths_by at 0.2.26).
+ *
+ * Only tab identity and parentage live here: no pty, no rendering, no persistence. Rows are kept
+ * in preorder with a parallel depth array. Ids come from a counter that is never reused (0 means
+ * "no tab"). Closing a tab promotes its direct children to its parent. A branch move is checked
+ * and built on a copy; only a successful, non-trivial move replaces the tree and bumps the
+ * topology revision, which callers pass back so a stale drag is refused. */
+#pragma cx use mc.buf
+
+typedef unsigned long long mc_tabid;
+
+enum { MC_WS_MAX_TABS = 256 };
+enum { MC_TAB_TERMINAL = 0, MC_TAB_BROWSER = 1 };
+enum { MC_PLACE_BEFORE = 1, MC_PLACE_INTO, MC_PLACE_AFTER, MC_PLACE_ROOT_TAIL };
+/* mc_ws_move_subtree results: 1 moved, 0 nothing to do, negative = Rust MoveError. */
+enum {
+    MC_MOVE_STALE = -1, MC_MOVE_MISSING_SOURCE = -2, MC_MOVE_MISSING_TARGET = -3,
+    MC_MOVE_SELF_OR_DESCENDANT = -4, MC_MOVE_BROWSER_NESTING = -5, MC_MOVE_MALFORMED_TREE = -6
+};
+
+typedef struct {
+    mc_tabid id;
+    mc_tabid parent;      /* 0: a root */
+    char *title;          /* owned */
+    int kind;             /* MC_TAB_* */
+    char *custom_title;   /* owned; 0 = no name the user typed */
+} mc_tabnode;
+
+typedef struct {
+    mc_tabnode nodes[MC_WS_MAX_TABS];
+    unsigned depths[MC_WS_MAX_TABS];
+    int n;
+    mc_tabid active;      /* 0: none */
+    unsigned long long next_id;
+    unsigned long long revision;
+} mc_workspace;
+
+void mc_ws_init(mc_workspace *w) { memset(w, 0, sizeof *w); w->next_id = 1; }
+
+void mc_ws_free(mc_workspace *w) {
+    int i;
+    for (i = 0; i < w->n; i++) { free(w->nodes[i].title); free(w->nodes[i].custom_title); }
+    mc_ws_init(w);
+}
+
+int mc_ws_index(const mc_workspace *w, mc_tabid id) {
+    int i;
+    for (i = 0; i < w->n; i++) if (w->nodes[i].id == id) return i;
+    return -1;
+}
+
+const mc_tabnode *mc_ws_node(const mc_workspace *w, mc_tabid id) {
+    int i = mc_ws_index(w, id);
+    return i < 0 ? 0 : &w->nodes[i];
+}
+
+/* compute_tree_depths_by: each node's ancestor count; -1 for a repeated id, a parent that is not
+   in NODES, or a cycle. */
+static int mc_ws_compute_depths(const mc_tabnode *nodes, int n, unsigned *out) {
+    int i, j, steps;
+    for (i = 0; i < n; i++)
+        for (j = 0; j < i; j++) if (nodes[i].id == nodes[j].id) return -1;
+    for (i = 0; i < n; i++) {
+        mc_tabid p = nodes[i].parent;
+        steps = 0;
+        while (p) {
+            for (j = 0; j < n && nodes[j].id != p; j++) ;
+            if (j == n || ++steps > n) return -1;
+            p = nodes[j].parent;
+        }
+        out[i] = (unsigned)steps;
+    }
+    return 0;
+}
+
+/* Rust valid_preorder: the depths match parentage and every row's parent is the row above it
+   on the current ancestry path. */
+static int mc_ws_valid_preorder(const mc_tabnode *nodes, const unsigned *depths, int n) {
+    unsigned computed[MC_WS_MAX_TABS];
+    mc_tabid ancestry[MC_WS_MAX_TABS];
+    int i, na = 0;
+    if (mc_ws_compute_depths(nodes, n, computed)) return 0;
+    for (i = 0; i < n; i++) if (computed[i] != depths[i]) return 0;
+    for (i = 0; i < n; i++) {
+        int d = (int)depths[i];
+        if (d > na) return 0;
+        na = d;
+        if (nodes[i].parent != (na ? ancestry[na - 1] : 0)) return 0;
+        ancestry[na++] = nodes[i].id;
+    }
+    return 1;
+}
+
+static int mc_ws_branch_end(const unsigned *depths, int n, int start) {
+    int e = start + 1;
+    while (e < n && depths[e] > depths[start]) e++;
+    return e;
+}
+
+/* Recompute depths from parentage. The tree this module builds cannot fail it; if it ever does,
+   the result is a flat tree (Rust's release behaviour; its debug build asserts). */
+static void mc_ws_recompute(mc_workspace *w) {
+    int i;
+    if (mc_ws_compute_depths(w->nodes, w->n, w->depths))
+        for (i = 0; i < w->n; i++) w->depths[i] = 0;
+}
+
+static char *mc_ws_dup(const char *s) {
+    size_t n = strlen(s);
+    char *d = (char *)malloc(n + 1);
+    if (d) memcpy(d, s, n + 1);
+    return d;
+}
+
+static mc_tabid mc_ws_add(mc_workspace *w, mc_tabid parent, const char *title, int kind, unsigned depth, int at) {
+    mc_tabid id;
+    char *t;
+    if (w->n >= MC_WS_MAX_TABS || w->next_id == ~0ULL) return 0;
+    t = mc_ws_dup(title);
+    if (!t) return 0;
+    id = w->next_id++;
+    memmove(&w->nodes[at + 1], &w->nodes[at], (size_t)(w->n - at) * sizeof(mc_tabnode));
+    memmove(&w->depths[at + 1], &w->depths[at], (size_t)(w->n - at) * sizeof(unsigned));
+    w->nodes[at].id = id; w->nodes[at].parent = parent; w->nodes[at].title = t;
+    w->nodes[at].kind = kind; w->nodes[at].custom_title = 0;
+    w->depths[at] = depth;
+    w->n++;
+    w->revision++;
+    w->active = id;
+    return id;
+}
+
+mc_tabid mc_ws_add_root(mc_workspace *w, const char *title) { return mc_ws_add(w, 0, title, MC_TAB_TERMINAL, 0, w->n); }
+
+mc_tabid mc_ws_add_browser_root(mc_workspace *w) { return mc_ws_add(w, 0, "browser", MC_TAB_BROWSER, 0, w->n); }
+
+/* A child goes at the end of its parent's branch (before the next row at the parent's depth or
+   above), not after every tab. 0 for an unknown parent or a full tree. */
+mc_tabid mc_ws_add_child(mc_workspace *w, mc_tabid parent, const char *title) {
+    int pi = mc_ws_index(w, parent), at;
+    if (pi < 0) return 0;
+    for (at = pi + 1; at < w->n && w->depths[at] > w->depths[pi]; at++) ;
+    return mc_ws_add(w, parent, title, MC_TAB_TERMINAL, w->depths[pi] + 1, at);
+}
+
+int mc_ws_set_active(mc_workspace *w, mc_tabid id) {
+    if (mc_ws_index(w, id) < 0) return 0;
+    w->active = id;
+    return 1;
+}
+
+/* NAME trimmed; blank clears the custom label. 0 for an unknown id. */
+int mc_ws_rename(mc_workspace *w, mc_tabid id, const char *name) {
+    int i = mc_ws_index(w, id);
+    long a, z;
+    char *t = 0;
+    if (i < 0) return 0;
+    mc_trim_space(name, (long)strlen(name), &a, &z);
+    if (z > a) {
+        t = (char *)malloc((size_t)(z - a) + 1);
+        if (!t) return 0;
+        memcpy(t, name + a, (size_t)(z - a));
+        t[z - a] = 0;
+    }
+    free(w->nodes[i].custom_title);
+    w->nodes[i].custom_title = t;
+    return 1;
+}
+
+/* The first browser tab in tree order, or 0. */
+mc_tabid mc_ws_browser_tab(const mc_workspace *w) {
+    int i;
+    for (i = 0; i < w->n; i++) if (w->nodes[i].kind == MC_TAB_BROWSER) return w->nodes[i].id;
+    return 0;
+}
+
+mc_tabid mc_ws_active_browser_tab(const mc_workspace *w) {
+    const mc_tabnode *t = mc_ws_node(w, w->active);
+    return t && t->kind == MC_TAB_BROWSER ? t->id : 0;
+}
+
+/* Remove ID; its children move to its parent. The active tab, if it was ID, becomes the row that
+   took its slot, else the new last row, else none. 1 when removed, 0 for an unknown id. */
+int mc_ws_close(mc_workspace *w, mc_tabid id) {
+    int i = mc_ws_index(w, id), k;
+    mc_tabid up;
+    if (i < 0) return 0;
+    up = w->nodes[i].parent;
+    free(w->nodes[i].title); free(w->nodes[i].custom_title);
+    memmove(&w->nodes[i], &w->nodes[i + 1], (size_t)(w->n - i - 1) * sizeof(mc_tabnode));
+    w->n--;
+    for (k = 0; k < w->n; k++) if (w->nodes[k].parent == id) w->nodes[k].parent = up;
+    mc_ws_recompute(w);
+    w->revision++;
+    if (w->active == id) w->active = i < w->n ? w->nodes[i].id : w->n ? w->nodes[w->n - 1].id : 0;
+    return 1;
+}
+
+/* Move SOURCE's whole branch to PLACE relative to TARGET (ignored for MC_PLACE_ROOT_TAIL).
+   EXPECTED_REVISION must be the current topology revision. No session or page host is touched. */
+int mc_ws_move_subtree(mc_workspace *w, mc_tabid source, int place, mc_tabid target, unsigned long long expected_revision) {
+    mc_tabnode cand[MC_WS_MAX_TABS], branch[MC_WS_MAX_TABS];
+    unsigned depths[MC_WS_MAX_TABS];
+    int si, se, ins, nb, nc, i, same = 1;
+    mc_tabid parent = 0;
+    if (expected_revision != w->revision) return MC_MOVE_STALE;
+    if (!mc_ws_valid_preorder(w->nodes, w->depths, w->n)) return MC_MOVE_MALFORMED_TREE;
+    si = mc_ws_index(w, source);
+    if (si < 0) return MC_MOVE_MISSING_SOURCE;
+    se = mc_ws_branch_end(w->depths, w->n, si);
+    if (place == MC_PLACE_ROOT_TAIL) {
+        ins = w->n;
+    } else {
+        int ti = mc_ws_index(w, target);
+        if (ti < 0) return MC_MOVE_MISSING_TARGET;
+        if (ti >= si && ti < se) return MC_MOVE_SELF_OR_DESCENDANT;
+        if (place == MC_PLACE_BEFORE) { ins = ti; parent = w->nodes[ti].parent; }
+        else if (place == MC_PLACE_AFTER) { ins = mc_ws_branch_end(w->depths, w->n, ti); parent = w->nodes[ti].parent; }
+        else { ins = mc_ws_branch_end(w->depths, w->n, ti); parent = target; }
+    }
+    if (w->nodes[si].kind == MC_TAB_BROWSER && parent) return MC_MOVE_BROWSER_NESTING;
+    nb = se - si;
+    memcpy(branch, &w->nodes[si], (size_t)nb * sizeof(mc_tabnode));
+    branch[0].parent = parent;
+    nc = 0;
+    for (i = 0; i < w->n; i++) if (i < si || i >= se) cand[nc++] = w->nodes[i];
+    if (ins > si) ins -= nb;
+    memmove(&cand[ins + nb], &cand[ins], (size_t)(nc - ins) * sizeof(mc_tabnode));
+    memcpy(&cand[ins], branch, (size_t)nb * sizeof(mc_tabnode));
+    nc += nb;
+    if (mc_ws_compute_depths(cand, nc, depths) || !mc_ws_valid_preorder(cand, depths, nc)) return MC_MOVE_MALFORMED_TREE;
+    for (i = 0; i < nc; i++)
+        if (cand[i].id != w->nodes[i].id || cand[i].parent != w->nodes[i].parent) same = 0;
+    if (same) return 0;
+    memcpy(w->nodes, cand, (size_t)nc * sizeof(mc_tabnode));
+    memcpy(w->depths, depths, (size_t)nc * sizeof(unsigned));
+    w->revision++;
+    return 1;
+}
+
+/* The same answer as mc_ws_move_subtree without changing W. */
+int mc_ws_preview_move(const mc_workspace *w, mc_tabid source, int place, mc_tabid target, unsigned long long expected_revision) {
+    static mc_workspace copy;
+    copy = *w;   /* shallow: a move only reorders nodes, it never frees or replaces a string */
+    return mc_ws_move_subtree(&copy, source, place, target, expected_revision);
+}
