@@ -18,6 +18,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.proc
 #pragma cx use sys.posix
+#pragma cx use sys.sysinfo
 
 static int ck_fail, ck_cases, ck_case_ok;
 static void ck_expect(int ok, const char *what) {
@@ -413,16 +414,17 @@ int main(int argc, char **argv) {
         ck_begin();
         sy_setenv("MINICON_CONFIG_DIR", dir, 1);
         mc_config_path(&b);
-        snprintf(bad, sizeof bad, "%s/minicon.json", dir);
+        int win = !strcmp(sy_os_name(), "windows");
+        snprintf(bad, sizeof bad, win ? "%s\\minicon.json" : "%s/minicon.json", dir);
         ck_expect(strcmp(b.p, bad) == 0, "MINICON_CONFIG_DIR path");
         sy_write_atomic(bad, "{\"cols\":77}", 11, 0644);
         mc_config_load(&c);
         ck_expect(c.has_cols && c.cols == 77, "load reads the configured directory");
         mc_config_free(&c);
         sy_setenv("MINICON_CONFIG_DIR", "", 1);
-        sy_setenv("HOME", "/h", 1);
+        sy_setenv(win ? "APPDATA" : "HOME", "/h", 1);
         mc_config_path(&b);
-        ck_expect(strcmp(b.p, "/h/.config/minicon.json") == 0, "HOME path");
+        ck_expect(strcmp(b.p, win ? "/h\\minicon.json" : "/h/.config/minicon.json") == 0, win ? "APPDATA path" : "HOME path");
         ck_end();
         sy_remove_all(dir);
     }
