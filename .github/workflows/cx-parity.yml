@@ -17,10 +17,12 @@ jobs:
     timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
-      CX_CACHE_DIR: ${{ runner.temp }}/cx-cache
-      CX_PKGS: ${{ runner.temp }}/cx-pkgs
     steps:
       - uses: actions/checkout@v4
+      - name: Scratch paths
+        run: |
+          echo "CX_CACHE_DIR=$RUNNER_TEMP/cx-cache" >> "$GITHUB_ENV"
+          echo "CX_PKGS=$RUNNER_TEMP/cx-pkgs" >> "$GITHUB_ENV"
       - name: Fetch pinned cx.com and cx-pkgs
         run: |
           cx_ver=$(awk -F'\t' '$1=="cx"{print $2}' cx/cx.lock.tsv)
