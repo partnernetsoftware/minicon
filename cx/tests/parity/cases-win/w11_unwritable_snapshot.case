@@ -1,0 +1,7 @@
+# Windows twin of s16. Rust: an_unwritable_snapshot_path_does_not_disturb_the_running_session
+write {dir}/blocker not a directory
+start --cols 80 --rows 24 --emit-snapshot {dir}/blocker/snapshot.json -e cmd.exe /d /q /k
+cli send-text "echo SNAPSHOT_SURVIVOR_%COMSPEC:~0,0%6\r"
+cli capture-pane
+poll 8000 SNAPSHOT_SURVIVOR_6
+absent {dir}/blocker/snapshot.json

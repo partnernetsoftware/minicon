@@ -21,7 +21,8 @@ Rules for this directory:
 | `cx.lock.tsv` | cx.com version + cx-pkgs commit |
 | `cxroot.tsv` | module roots (`P` rows resolve in `CX_PKGS`) |
 | `tests/parity.cx` | parity driver: runs case scripts against any MiniCon binary through `minicon cli` |
-| `tests/parity/cases/*.case` | ported cases (`s*` headless, `g*` need an attached window) |
+| `tests/parity/cases/*.case` | ported cases (`s*` headless, `g*` need an attached window); Unix shell |
+| `tests/parity/cases-win/*.case` | Windows twins using `cmd.exe` (`s05`-`s08` run unchanged on Windows) |
 | `tests/parity-cases.tsv` | every Rust product test, its first cx milestone and its ported case |
 | `tests/vt/traces.tsv`, `traces/*.raw`, `expected/*.txt` | VT trace corpus: raw PTY bytes (32 synthetic escape-family traces, 7 recorded real programs) and the Rust 0.2.26 `capture-pane` dump of each |
 | `bench/baseline.tsv` | Rust 0.2.26 RSS / flood / resize numbers the cx build is reported against |

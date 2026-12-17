@@ -1,0 +1,8 @@
+# Windows twin of s04. Rust: mux_bounded_refusals_exit_nonzero_and_leave_the_workspace_untouched
+start --cols 80 --rows 24 -e cmd.exe /d /q /k
+cli no-such-verb
+rc 2
+has no-such-verb
+run mux --control {ep} kill-window -t 9
+rcnot 0
+has out of range

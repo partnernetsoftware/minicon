@@ -1,0 +1,9 @@
+# Rust: a_host_whose_program_cannot_be_spawned_dies_and_says_why (Windows branch),
+#       nonexistent_program_via_dash_e_exits_cleanly_instead_of_hanging (Windows branch)
+# ConPTY starts first, so the failure belongs to the tab: host stays up, child is dead, code != 0.
+start --cols 80 --rows 24 -e minicon-no-such-program-for-this-test
+cli list-tabs
+poll 8000 "child_alive": false
+lacks "child_exit_code": 0,
+cli list-tabs
+rc 0

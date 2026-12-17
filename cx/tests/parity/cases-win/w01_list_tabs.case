@@ -1,0 +1,7 @@
+# Windows twin of s01. Rust: the_two_snapshots_agree_on_title_and_child_life
+start --cols 80 --rows 24 -e cmd.exe /d /q /k
+cli list-tabs
+rc 0
+has "id": "@1"
+has "cols": 80
+has "child_alive": true

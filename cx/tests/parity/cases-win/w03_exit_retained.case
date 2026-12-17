@@ -1,0 +1,5 @@
+# Windows twin of s03. Rust: snapshot_reports_exit_code_and_retains_tab_until_explicit_close
+start --cols 80 --rows 24 -e cmd.exe /d /c exit 7
+cli list-tabs
+poll 8000 "child_exit_code": 7
+has "child_alive": false

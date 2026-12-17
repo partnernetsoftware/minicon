@@ -1,0 +1,5 @@
+# Windows twin of s17. Rust: ordinary_console_child_reaches_its_automatic_control_endpoint
+start --cols 120 --rows 24 -e cmd.exe /d /q /k
+cli send-text "\"%MINICON_BIN%\" cli list-tabs | findstr child_alive\r"
+cli capture-pane
+poll 10000 "child_alive": true

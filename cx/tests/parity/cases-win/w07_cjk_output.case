@@ -1,0 +1,6 @@
+# Windows twin of s11. Rust: cjk_output_from_a_real_child_process_appears_as_actual_characters
+start --cols 80 --rows 24 -e cmd.exe /d /c "chcp 65001>nul && echo CJK_MARKER_中文字形"
+cli list-tabs
+poll 8000 "child_exit_code": 0
+cli capture-pane
+has CJK_MARKER_中文字形

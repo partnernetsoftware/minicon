@@ -1,0 +1,8 @@
+# Windows twin of s09. Rust: a_taken_endpoint_fails_at_startup_instead_of_opening_a_window
+start --cols 80 --rows 24 -e cmd.exe /d /q /k
+wrun --no-activate --control {ep} -e cmd.exe /d /q /k
+rcnot 0
+has control endpoint unavailable
+cli list-tabs
+rc 0
+has "id": "@1"

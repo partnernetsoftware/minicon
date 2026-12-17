@@ -1,0 +1,7 @@
+# Windows twin of s02. Rust: controlled_text_and_paste_both_reach_the_pty
+# %COMSPEC:~0,0% expands to nothing, so only the output line holds the marker.
+start --cols 80 --rows 24 -e cmd.exe /d /q /k
+cli send-text "echo PARITY_%COMSPEC:~0,0%42\r"
+rc 0
+cli capture-pane
+poll 8000 PARITY_42

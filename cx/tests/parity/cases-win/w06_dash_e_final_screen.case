@@ -1,0 +1,6 @@
+# Windows twin of s10. Rust: dash_e_passthrough_retains_final_screen_after_child_exit
+start --cols 80 --rows 24 -e cmd.exe /d /c echo DASH_E_PASSTHROUGH_MARKER
+cli list-tabs
+poll 8000 "child_exit_code": 0
+cli capture-pane
+has DASH_E_PASSTHROUGH_MARKER

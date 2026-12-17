@@ -1,0 +1,5 @@
+# Windows twin of s14. Rust: spawned_shell_receives_its_own_control_endpoint_as_minicon_control
+start --cols 120 --rows 24 -e cmd.exe /d /q /k
+cli send-text "echo MUX_ENV_%MINICON_CONTROL%\r"
+cli capture-pane
+poll 8000 MUX_ENV_{ep}
