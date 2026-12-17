@@ -107,7 +107,7 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/check-keymap.cx
           "$RUNNER_TEMP/cx.com" cx/tests/check-composer.cx
           "$RUNNER_TEMP/cx.com" cx/tests/check-config.cx
-          "$RUNNER_TEMP/cx.com" cx/tests/check-workspace.cx
+          "$RUNNER_TEMP/cx.com" cx/tests/check-workspace.cx -- -v
       - name: Parity cases against the cx build
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \

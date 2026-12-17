@@ -6,7 +6,11 @@ static int ck_fail, ck_cases, ck_case_ok;
 static void ck_expect(int ok, const char *what) {
     if (!ok) { printf("FAIL %s\n", what); ck_case_ok = 0; }
 }
-static void ck_begin(void) { ck_case_ok = 1; ck_cases++; }
+static int ck_trace;
+static void ck_begin(void) {
+    ck_case_ok = 1; ck_cases++;
+    if (ck_trace) { fprintf(stderr, "case %d\n", ck_cases); fflush(stderr); }
+}
 static void ck_end(void) { if (!ck_case_ok) ck_fail++; }
 
 static mc_workspace w;
@@ -26,8 +30,9 @@ static int ck_depths(const unsigned *want, int n) {
 static mc_tabid ck_parent(mc_tabid id) { const mc_tabnode *t = mc_ws_node(&w, id); return t ? t->parent : 9999999; }
 static unsigned ck_depth_of(mc_tabid id) { return w.depths[mc_ws_index(&w, id)]; }
 
-int main(void) {
+int main(int argc, char **argv) {
     int i;
+    ck_trace = argc > 1 && !strcmp(argv[1], "-v");
 
     /* moving_a_branch_keeps_preorder_identity_and_active_session */
     ck_begin();
