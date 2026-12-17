@@ -12,8 +12,9 @@
 #pragma cx use sys.sysinfo
 #pragma cx use vt.screen
 #pragma cx use mc.buf
+#pragma cx use sys.sysinfo
 
-enum { MC_TAB_SCROLLBACK = 4000, MC_TAB_READ = 65536 };  /* SCROLLBACK lines as Rust src/main.rs (4000) */
+enum { MC_TAB_SCROLLBACK = 4000, MC_TAB_READ = 65536, MC_TAB_NO_SLAVE = -100000 };  /* SCROLLBACK lines as Rust src/main.rs (4000) */
 
 typedef struct {
     int used;
@@ -31,7 +32,7 @@ typedef struct {
 
 static void mc_tab_basename(const char *path, char *dst, int cap) {
     const char *b = path, *p;
-    for (p = path; *p; p++) if (*p == '/') b = p + 1;
+    for (p = path; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
     snprintf(dst, (size_t)cap, "%s", *b ? b : path);
 }
 
@@ -48,10 +49,11 @@ int mc_tab_start(mc_tab *t, int id, int parent, char **argv, const char *cwd, in
     mc_tab_basename(argv[0], t->name, (int)sizeof t->name);
     r = sy_pty_open(&t->master, slave_name, (int)sizeof slave_name);
     if (r < 0) { snprintf(err, (size_t)errcap, "pty open failed: %s", strerror(-r)); t->master = -1; return r; }
-    /* G23: std cannot open the slave with O_NOCTTY yet. The open only takes a controlling
-       terminal when the host is a session leader without one; the host never calls setsid. */
-    slave = sy_open(slave_name, O_RDWR, 0);
-    if (slave < 0) {
+    /* A pseudo console has no slave: the spawn takes the master (G1). G23: std cannot open a
+       POSIX slave with O_NOCTTY yet; the open only takes a controlling terminal when the host
+       is a session leader without one, and the host never calls setsid. */
+    slave = !strcmp(sy_os_name(), "windows") ? MC_TAB_NO_SLAVE : sy_open(slave_name, O_RDWR, 0);
+    if (slave < 0 && slave != MC_TAB_NO_SLAVE) {
         snprintf(err, (size_t)errcap, "pty slave open failed: %s", strerror(-slave));
         sy_close(t->master); t->master = -1;
         return slave;
@@ -63,9 +65,9 @@ int mc_tab_start(mc_tab *t, int id, int parent, char **argv, const char *cwd, in
     o.argv = argv;
     o.cwd = cwd;
     o.flags = SY_SPAWN_PTY;
-    o.pty_fd = slave;
+    o.pty_fd = slave >= 0 ? slave : t->master;
     r = sy_proc_spawn(&o, &t->child);
-    sy_close(slave);
+    if (slave >= 0) sy_close(slave);
     if (r < 0) {
         if (r == -ENOENT)
             snprintf(err, (size_t)errcap, "%s: PTY spawn failed (pty_spawn_failed): PTY executable not found on PATH: %s",

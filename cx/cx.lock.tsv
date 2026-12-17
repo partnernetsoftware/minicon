@@ -1,4 +1,5 @@
 # MiniCon cx build pin: the cx.com release and the cx-pkgs commit it builds against.
-# cx-pkgs main adf3832: G1 ConPTY, G22 combining marks (vt_cell_text), G24 tx_dtoa_shortest; move cx to 0.5.136 once released.
+# cx-pkgs d94667d = lane/claude/g3-winpipe (Windows named pipes + sy_poll over ConPTY/pipe fds, G3) on main adf3832
+# (G1 ConPTY, G22, G24). Back to a main commit once G3 merges; move cx to 0.5.136 once released.
 cx	0.5.135
-cx-pkgs	adf3832f8997c3bb0afa1c18cec3bb5aa98a5fd9
+cx-pkgs	d94667da344e82d7908de42c43b632a6e97f8476

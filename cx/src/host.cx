@@ -7,6 +7,7 @@
 #pragma cx use sys.io
 #pragma cx use sys.env
 #pragma cx use sys.net
+#pragma cx use sys.winbridge
 #pragma cx use sys.poll
 #pragma cx use sys.sig
 #pragma cx use sys.time
@@ -36,6 +37,7 @@ typedef struct {
     mc_workspace ws;      /* the tab tree: ids, parentage, order, the active tab */
     mc_conn conns[MC_MAX_CONNS];
     int listen_fd;
+    int pipe;             /* the endpoint is a Windows named pipe (pipe:...) */
     char sock_path[256];
     char endpoint[300];
     char **shell_argv;
@@ -601,12 +603,26 @@ static void mc_conn_check_wait(mc_conn *c, long now) {
 
 /* ---- endpoint ---- */
 
-/* Bind the control endpoint SPEC ("unix:PATH"). 0, or -1 with a message on stderr. */
+/* Bind the control endpoint SPEC: "unix:PATH" (a socket, mode 0600) or, on Windows,
+   "pipe:\\.\pipe\NAME" (a named pipe for this user, G3). 0, or -1 with a message on stderr. */
 static int mc_host_listen(const char *spec) {
     const char *path;
     int fd;
+    if (!strncmp(spec, "pipe:", 5) && spec[5]) {
+        fd = sy_pipe_listen(spec + 5);
+        if (fd == -EADDRINUSE) {
+            fprintf(stderr, "minicon: control endpoint unavailable: %s is in use by another MiniCon\n", spec);
+            return -1;
+        }
+        if (fd < 0) { fprintf(stderr, "minicon: control endpoint unavailable: %s: %s\n", spec, strerror(-fd)); return -1; }
+        sy_fd_nonblock(fd, 1);
+        mc_h.pipe = 1;
+        snprintf(mc_h.endpoint, sizeof mc_h.endpoint, "%s", spec);
+        mc_h.listen_fd = fd;
+        return 0;
+    }
     if (strncmp(spec, "unix:", 5) || !spec[5]) {
-        fprintf(stderr, "minicon: control endpoint unavailable: %s: this build serves unix:PATH endpoints only\n", spec);
+        fprintf(stderr, "minicon: control endpoint unavailable: %s: expected unix:PATH or pipe:\\\\.\\pipe\\NAME\n", spec);
         return -1;
     }
     path = spec + 5;
@@ -630,7 +646,7 @@ static int mc_host_listen(const char *spec) {
 }
 
 static void mc_host_accept(void) {
-    int i, fd = sy_tcp_accept(mc_h.listen_fd, 0);
+    int i, fd = mc_h.pipe ? sy_pipe_accept(mc_h.listen_fd) : sy_tcp_accept(mc_h.listen_fd, 0);
     if (fd < 0) return;
     for (i = 0; i < MC_MAX_CONNS; i++)
         if (mc_h.conns[i].fd < 0) {
@@ -696,7 +712,7 @@ static void mc_host_shutdown(void) {
         if (mc_h.conns[i].fd >= 0) { sy_close(mc_h.conns[i].fd); mc_buf_free(&mc_h.conns[i].in); free(mc_h.conns[i].wait_text); }
     while (mc_h.ntabs) mc_host_close_tab(mc_h.tabs[mc_h.ntabs - 1].id);
     mc_ws_free(&mc_h.ws);
-    if (mc_h.listen_fd >= 0) { sy_close(mc_h.listen_fd); sy_unlink(mc_h.sock_path); }
+    if (mc_h.listen_fd >= 0) { sy_close(mc_h.listen_fd); if (!mc_h.pipe) sy_unlink(mc_h.sock_path); }
 }
 
 static volatile int mc_host_stop;

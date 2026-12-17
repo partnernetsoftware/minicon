@@ -4,6 +4,7 @@
 #pragma cx use sys.io
 #pragma cx use sys.env
 #pragma cx use sys.net
+#pragma cx use sys.winbridge
 #pragma cx use mc.buf
 #pragma cx use mc.wire
 
@@ -31,11 +32,12 @@ int mc_client_run(const char *family, int argc, char **argv) {
         fprintf(stderr, "minicon %s: --control is required unless MINICON_CONTROL is set\n", family);
         return 2;
     }
-    if (strncmp(control, "unix:", 5) || !control[5]) {
-        fprintf(stderr, "minicon %s: control endpoint %s: this build reaches unix:PATH endpoints only\n", family, control);
+    if (!strncmp(control, "pipe:", 5) && control[5]) fd = sy_pipe_connect(control + 5, 5000);
+    else if (!strncmp(control, "unix:", 5) && control[5]) fd = sy_unix_connect(control + 5, 5000);
+    else {
+        fprintf(stderr, "minicon %s: minicon control requires pipe:<name> or unix:<absolute-path>\n", family);
         return 2;
     }
-    fd = sy_unix_connect(control + 5, 5000);
     if (fd < 0) {
         fprintf(stderr, "minicon %s: cannot reach control endpoint %s: %s\n", family, control, strerror(-fd));
         return 1;

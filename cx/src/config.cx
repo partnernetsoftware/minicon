@@ -22,6 +22,7 @@
 #pragma cx use text.num
 #pragma cx use sys.fs
 #pragma cx use sys.env
+#pragma cx use sys.sysinfo
 #pragma cx use mem.heap
 
 enum {
@@ -422,6 +423,11 @@ int mc_config_path(mc_buf *out) {
     mc_buf_reset(out);
     if (dir[0]) {
         mc_buf_str(out, dir);
+    } else if (!strcmp(sy_os_name(), "windows")) {
+        /* Rust: the roaming application-data folder (SHGetFolderPathW CSIDL_APPDATA) */
+        const char *app = sy_env_or("APPDATA", 0);
+        if (!app || !app[0]) return -1;
+        mc_buf_str(out, app);
     } else {
         const char *home = sy_env_or("HOME", 0);
         if (!home) return -1;
@@ -429,7 +435,7 @@ int mc_config_path(mc_buf *out) {
         if (out->n > 0 && out->p[out->n - 1] != '/') mc_buf_ch(out, '/');
         mc_buf_str(out, ".config");
     }
-    if (out->n > 0 && out->p[out->n - 1] != '/') mc_buf_ch(out, '/');
+    if (out->n > 0 && out->p[out->n - 1] != '/' && out->p[out->n - 1] != '\\') mc_buf_ch(out, strcmp(sy_os_name(), "windows") ? '/' : '\\');
     mc_buf_str(out, "minicon.json");
     return out->oom ? -1 : 0;
 }

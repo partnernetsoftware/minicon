@@ -118,8 +118,14 @@ int main(int argc, char **argv) {
     sy_setenv("TERM", cfg.term.p ? cfg.term.p : "xterm-256color", 1);
     sy_setenv("COLORTERM", "truecolor", 1);
     mc_config_free(&cfg);
+#if defined(_WIN32)
+    /* Rust default_terminal_shell: COMSPEC, else the system cmd.exe */
+    shell_argv[0] = (char *)sy_env_or("COMSPEC", "C:\\Windows\\System32\\cmd.exe");
+    if (!shell_argv[0][0]) shell_argv[0] = "C:\\Windows\\System32\\cmd.exe";
+#else
     shell_argv[0] = (char *)sy_env_or("SHELL", "/bin/sh");
     if (!shell_argv[0][0]) shell_argv[0] = "/bin/sh";
+#endif
     shell_argv[1] = 0;
     if (sy_self_path(self, (int)sizeof self) < 0) self[0] = 0;
     /* new-tab starts what the first tab started, as Rust MiniCon does */
