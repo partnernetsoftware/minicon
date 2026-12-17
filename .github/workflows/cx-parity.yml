@@ -67,3 +67,37 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
             --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
             --dir "$RUNNER_TEMP/parity-cx-vt" --cx --vt cx/tests/vt
+
+  # The cx MiniCon on macOS (M1 covers Linux and macOS). No Rust run here: the Rust
+  # cases above already pin the expected behaviour.
+  cx-macos:
+    runs-on: macos-14
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scratch paths
+        run: |
+          echo "CX_CACHE_DIR=$RUNNER_TEMP/cx-cache" >> "$GITHUB_ENV"
+          echo "CX_PKGS=$RUNNER_TEMP/cx-pkgs" >> "$GITHUB_ENV"
+      - name: Fetch pinned cx.com and cx-pkgs
+        run: |
+          cx_ver=$(awk -F'\t' '$1=="cx"{print $2}' cx/cx.lock.tsv)
+          pkgs=$(awk -F'\t' '$1=="cx-pkgs"{print $2}' cx/cx.lock.tsv)
+          gh release download "v$cx_ver" -R partnernetsoftware/cx -p cx.com -D "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/cx.com"
+          git init -q "$CX_PKGS"
+          git -C "$CX_PKGS" fetch -q --depth 1 https://github.com/partnernetsoftware/cx-pkgs "$pkgs"
+          git -C "$CX_PKGS" checkout -q FETCH_HEAD
+      - name: Build the cx MiniCon
+        run: '"$RUNNER_TEMP/cx.com" -b osx/arm64 cx/minicon.cx -o "$RUNNER_TEMP/minicon-cx"'
+      - name: Parity cases against the cx build
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-cx" \
+            --dir "$RUNNER_TEMP/p" cx/tests/parity/cases/*.case cx/tests/parity/cases-cx/*.case
+      - name: VT trace corpus against the cx build
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-cx" --dir "$RUNNER_TEMP/pv" --cx --vt cx/tests/vt
