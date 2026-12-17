@@ -1,0 +1,249 @@
+/* mc.window: the host's one window (M3 T3.5/T3.6 on X11 today; Win32 and AppKit join through
+ * pkgs/gui). It owns the font set, the mc.paint framebuffer and the gui.gui window; the host owns
+ * the tabs and tells it which screen to show.
+ *
+ * Present: mc_window_present paints the damaged rows of the shown screen and blits only those
+ *   rows (whole width), then flushes. `rows_blitted` counts them next to paint's counters.
+ * Keys: mc_window_key_bytes turns a KEY_DOWN into the bytes a terminal sends (xterm), so the host
+ *   writes them to the active tab like send-text.
+ * Screenshot: the presented frame as an RGB PNG (pkgs/png), as Rust's screenshot-pane writes. */
+#pragma cx module window
+#pragma cx use gui.gui
+#pragma cx use gui.ev
+#pragma cx use font.glyph
+#pragma cx use png.png
+#pragma cx use vt.screen
+#pragma cx use mc.paint
+#pragma cx use mc.buf
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+
+enum { MC_WINDOW_FONT_PX = 15 };
+
+typedef struct {
+    gu_window win;
+    mc_paint paint;
+    fg_set *fonts;
+    int on;
+    int shown;                 /* @ID shown in the frame, 0 none */
+    long rows_blitted, presents;
+} mc_window;
+
+/* Monospace primaries first, then CJK and symbol fallbacks; missing files are skipped. The
+   MINICON_FONT environment variable names a primary that goes before them all. */
+static const char *mc_window_fonts[] = {
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "C:\\Windows\\Fonts\\consola.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    0
+};
+
+/* Font set for the window; 0 when no font file could be opened (cells still paint, no glyphs). */
+static fg_set *mc_window_load_fonts(void) {
+    fg_set *fs = 0;
+    const char *own = sy_env_or("MINICON_FONT", "");
+    int i, n = 0;
+    if (fg_new(&fs, 4096) != 0) return 0;
+    if (own[0] && sy_access(own, 0) == 0 && fg_add_file(fs, own) >= 0) n++;
+    for (i = 0; mc_window_fonts[i]; i++)
+        if (sy_access(mc_window_fonts[i], 0) == 0 && fg_add_file(fs, mc_window_fonts[i]) >= 0) n++;
+    if (!n) { fg_free(fs); return 0; }
+    return fs;
+}
+
+int mc_window_attached(const mc_window *w) { return w->on; }
+
+/* Open the window for ROWS x COLS cells. 0, or -errno with a reason in ERR. */
+int mc_window_attach(mc_window *w, const char *title, int rows, int cols, char *err, int errcap) {
+    int r;
+    if (w->on) return 0;
+    if (!strcmp(gu_backend_name(), "none")) {
+        snprintf(err, (size_t)errcap, "no window system on %s in this build", sy_os_name());
+        return -ENOSYS;
+    }
+    if (!w->fonts) w->fonts = mc_window_load_fonts();
+    mc_paint_init(&w->paint, w->fonts, MC_WINDOW_FONT_PX);
+    r = mc_paint_size(&w->paint, rows, cols);
+    if (r < 0) { snprintf(err, (size_t)errcap, "frame: %s", strerror(-r)); return r; }
+    r = gu_open(&w->win, title, w->paint.w, w->paint.h);
+    if (r < 0) {
+        snprintf(err, (size_t)errcap, "open window: %s", strerror(-r));
+        mc_paint_free(&w->paint);
+        return r;
+    }
+    gu_size_hints(&w->win, w->paint.cell_w * 2, w->paint.cell_h, w->paint.cell_w, w->paint.cell_h, 0, 0);
+    w->on = 1;
+    w->shown = 0;
+    return 0;
+}
+
+void mc_window_detach(mc_window *w) {
+    if (!w->on) return;
+    gu_close(&w->win);
+    mc_paint_free(&w->paint);
+    w->on = 0;
+    w->shown = 0;
+}
+
+int mc_window_fd(const mc_window *w) { return w->on ? gu_fd(&w->win) : -1; }
+
+/* Next window event without waiting: 1 event in *E, 0 none, -errno (the window is gone). */
+int mc_window_next(mc_window *w, gu_event *e) {
+    if (!w->on) return 0;
+    return gu_next(&w->win, e, 0);
+}
+
+/* Cells that fit a W x H client area (at least 1 x 1). */
+void mc_window_cells(const mc_window *w, int width, int height, int *rows, int *cols) {
+    *cols = width / (w->paint.cell_w > 0 ? w->paint.cell_w : 1);
+    *rows = height / (w->paint.cell_h > 0 ? w->paint.cell_h : 1);
+    if (*cols < 1) *cols = 1;
+    if (*rows < 1) *rows = 1;
+}
+
+/* The frame follows a new cell grid (after a resize); the next present repaints everything. */
+int mc_window_regrid(mc_window *w, int rows, int cols) {
+    if (!w->on) return 0;
+    return mc_paint_size(&w->paint, rows, cols);
+}
+
+/* Ask the window system for a W x H client area (a RESIZE event reports what it granted). */
+int mc_window_resize(mc_window *w, int width, int height) {
+    return w->on ? gu_resize(&w->win, width, height) : 0;
+}
+
+/* Repaint everything next time (expose, tab switch). */
+void mc_window_damage_all(mc_window *w) { w->paint.full = 1; }
+
+/* Paint screen S of tab ID and blit the rows that changed. Rows blitted, or -errno. */
+int mc_window_present(mc_window *w, vt_screen *s, int id) {
+    int r, n = 0, y0 = -1;
+    if (!w->on || !s) return 0;
+    if (id != w->shown) { w->paint.full = 1; w->shown = id; }
+    mc_paint_screen(&w->paint, s);
+    /* blit runs of consecutive painted rows as one rectangle */
+    for (r = 0; r <= w->paint.rows; r++) {
+        int marked = r < w->paint.rows && w->paint.mark[r];
+        if (marked && y0 < 0) y0 = r;
+        if (!marked && y0 >= 0) {
+            int rc = gu_blit(&w->win, w->paint.px + (long)y0 * w->paint.cell_h * w->paint.w, w->paint.w,
+                             0, y0 * w->paint.cell_h, w->paint.w, (r - y0) * w->paint.cell_h);
+            if (rc < 0) return rc;
+            n += r - y0;
+            y0 = -1;
+        }
+        if (marked) w->paint.mark[r] = 0;
+    }
+    if (n) {
+        int rc = gu_flush(&w->win);
+        if (rc < 0) return rc;
+        w->rows_blitted += n;
+        w->presents++;
+    }
+    return n;
+}
+
+/* The presented frame of screen S (tab ID) as a PNG at PATH. 0, or -errno with ERR. */
+int mc_window_screenshot(mc_window *w, vt_screen *s, int id, const char *path, long *encode_ns,
+                         char *err, int errcap) {
+    unsigned char *rgb, *png = 0;
+    long i, n, len = 0, t0;
+    int r;
+    if (!w->on) { snprintf(err, (size_t)errcap, "the window is detached; attach-gui first"); return -ENOTCONN; }
+    r = mc_window_present(w, s, id);
+    if (r < 0) { snprintf(err, (size_t)errcap, "present: %s", strerror(-r)); return r; }
+    n = (long)w->paint.w * w->paint.h;
+    t0 = (long)sy_mono_ns();
+    rgb = mm_alloc((size_t)n * 3);
+    if (!rgb) { snprintf(err, (size_t)errcap, "out of memory"); return -ENOMEM; }
+    for (i = 0; i < n; i++) {
+        uint32_t px = w->paint.px[i];
+        rgb[3 * i] = (unsigned char)(px >> 16);
+        rgb[3 * i + 1] = (unsigned char)(px >> 8);
+        rgb[3 * i + 2] = (unsigned char)px;
+    }
+    {
+        png_opts o;
+        memset(&o, 0, sizeof o);
+        o.ctype = 2;
+        o.depth = 8;
+        o.filter = PNG_FILTER_AUTO;
+        r = (int)png_encode(rgb, w->paint.w, w->paint.h, (long)w->paint.w * 3, &o, &png, &len);
+    }
+    mm_free(rgb);
+    if (r < 0) { snprintf(err, (size_t)errcap, "encode screenshot: %s", strerror(-r)); return r; }
+    *encode_ns = (long)sy_mono_ns() - t0;
+    r = sy_write_atomic(path, png, len, 0644);
+    mm_free(png);
+    if (r < 0) {
+        snprintf(err, (size_t)errcap, "write screenshot: %s: %s", path, strerror(-r));
+        return r;
+    }
+    return 0;
+}
+
+static void mc_window_utf8(mc_buf *b, unsigned cp) {
+    if (cp < 0x80) mc_buf_ch(b, (char)cp);
+    else if (cp < 0x800) { mc_buf_ch(b, (char)(0xC0 | cp >> 6)); mc_buf_ch(b, (char)(0x80 | (cp & 63))); }
+    else if (cp < 0x10000) {
+        mc_buf_ch(b, (char)(0xE0 | cp >> 12)); mc_buf_ch(b, (char)(0x80 | (cp >> 6 & 63)));
+        mc_buf_ch(b, (char)(0x80 | (cp & 63)));
+    } else {
+        mc_buf_ch(b, (char)(0xF0 | cp >> 18)); mc_buf_ch(b, (char)(0x80 | (cp >> 12 & 63)));
+        mc_buf_ch(b, (char)(0x80 | (cp >> 6 & 63))); mc_buf_ch(b, (char)(0x80 | (cp & 63)));
+    }
+}
+
+/* Bytes an xterm sends for key event E (APP_CURSOR: DECCKM is on). 1 when B got bytes. */
+int mc_window_key_bytes(const gu_event *e, int app_cursor, mc_buf *b) {
+    static const char *fkeys[12] = {"\033OP", "\033OQ", "\033OR", "\033OS", "\033[15~", "\033[17~",
+                                     "\033[18~", "\033[19~", "\033[20~", "\033[21~", "\033[23~", "\033[24~"};
+    int k = e->key, ctrl = (e->mods & GU_MOD_CTRL) != 0, alt = (e->mods & GU_MOD_ALT) != 0;
+    long at = b->n;
+    if (e->type != GU_EV_KEY_DOWN) return 0;
+    if (alt) mc_buf_ch(b, '\033');
+    switch (k) {
+    case GU_KEY_UP: case GU_KEY_DOWN: case GU_KEY_RIGHT: case GU_KEY_LEFT:
+        mc_buf_ch(b, '\033'); mc_buf_ch(b, app_cursor ? 'O' : '[');
+        mc_buf_ch(b, "ABCD"[k == GU_KEY_UP ? 0 : k == GU_KEY_DOWN ? 1 : k == GU_KEY_RIGHT ? 2 : 3]);
+        return 1;
+    case GU_KEY_HOME: mc_buf_str(b, "\033[H"); return 1;
+    case GU_KEY_END: mc_buf_str(b, "\033[F"); return 1;
+    case GU_KEY_PAGE_UP: mc_buf_str(b, "\033[5~"); return 1;
+    case GU_KEY_PAGE_DOWN: mc_buf_str(b, "\033[6~"); return 1;
+    case GU_KEY_INSERT: mc_buf_str(b, "\033[2~"); return 1;
+    case GU_KEY_DELETE: mc_buf_str(b, "\033[3~"); return 1;
+    case GU_KEY_ENTER: mc_buf_ch(b, '\r'); return 1;
+    case GU_KEY_TAB: mc_buf_ch(b, '\t'); return 1;
+    case GU_KEY_BACKSPACE: mc_buf_ch(b, '\177'); return 1;
+    case GU_KEY_ESCAPE: mc_buf_ch(b, '\033'); return 1;
+    default: break;
+    }
+    if (k >= GU_KEY_F1 && k < GU_KEY_F1 + 12) { mc_buf_str(b, fkeys[k - GU_KEY_F1]); return 1; }
+    if (ctrl && k > 0 && k < 128) {
+        int c = k;
+        if (c >= 'a' && c <= 'z') c = c - 'a' + 1;
+        else if (c >= '@' && c <= '_') c = c - '@';
+        else if (c == ' ' || c == '2') c = 0;
+        else if (c == '?' || c == '/') c = c == '?' ? 127 : 31;
+        else c = -1;
+        if (c >= 0) { mc_buf_ch(b, (char)c); return 1; }
+    }
+    if (e->cp > 0) { mc_window_utf8(b, (unsigned)e->cp); return 1; }
+    b->n = at;   /* a lone modifier or an unknown key: drop the ESC that Alt queued */
+    return 0;
+}

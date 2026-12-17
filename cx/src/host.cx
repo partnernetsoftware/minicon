@@ -18,6 +18,8 @@
 #pragma cx use mc.wire
 #pragma cx use mc.tab
 #pragma cx use mc.workspace
+#pragma cx use mc.window
+#pragma cx use gui.ev
 
 enum { MC_MAX_TABS = 64, MC_MAX_CONNS = 64, MC_WAIT_DEFAULT_MS = 10000 };
 
@@ -46,6 +48,7 @@ typedef struct {
     const char *snapshot;
     long snapshot_due, snapshot_fed;
     int closing;
+    mc_window win;        /* the one window (M3); detached when win.on is 0 */
 } mc_host;
 
 static mc_host mc_h;
@@ -118,6 +121,45 @@ static void mc_host_close_tab(int id) {
     mc_ws_set_active(&mc_h.ws, (mc_tabid)id);
     mc_ws_close(&mc_h.ws, (mc_tabid)id);
     mc_host_sync();
+}
+
+/* Every tab and the window follow mc_h.rows x mc_h.cols. */
+static void mc_host_regrid(void) {
+    int i;
+    for (i = 0; i < mc_h.ntabs; i++) mc_tab_resize(&mc_h.tabs[i], mc_h.rows, mc_h.cols);
+    mc_window_regrid(&mc_h.win, mc_h.rows, mc_h.cols);
+}
+
+/* ---- the window (M3): events in, the active tab out ---- */
+
+/* Handle every queued window event. */
+static void mc_host_window_events(void) {
+    gu_event e;
+    int r;
+    while ((r = mc_window_next(&mc_h.win, &e)) > 0) {
+        mc_tab *t = mc_host_tab(mc_h.active);
+        if (e.type == GU_EV_KEY_DOWN && t) {
+            mc_buf b = {0};
+            if (mc_window_key_bytes(&e, vt_screen_mode(t->scr, VT_MODE_APP_CURSOR), &b) && b.n)
+                mc_tab_send(t, b.p, b.n);
+            mc_buf_free(&b);
+        } else if (e.type == GU_EV_RESIZE) {
+            int rows, cols;
+            mc_window_cells(&mc_h.win, e.w, e.h, &rows, &cols);
+            if (rows != mc_h.rows || cols != mc_h.cols) { mc_h.rows = rows; mc_h.cols = cols; mc_host_regrid(); }
+        } else if (e.type == GU_EV_EXPOSE) {
+            mc_window_damage_all(&mc_h.win);
+        } else if (e.type == GU_EV_CLOSE) {
+            mc_h.closing = 1;   /* Rust: closing the window exits */
+        }
+    }
+    if (r < 0) mc_window_detach(&mc_h.win);   /* the display went away: keep the sessions */
+}
+
+static void mc_host_present(void) {
+    mc_tab *t = mc_host_tab(mc_h.active);
+    if (!mc_window_attached(&mc_h.win) || !t) return;
+    if (mc_window_present(&mc_h.win, t->scr, t->id) < 0) mc_window_detach(&mc_h.win);
 }
 
 /* ---- arguments of a request ---- */
@@ -251,7 +293,7 @@ static const char *mc_cli_usage =
     "       --target self uses this Console child's MINICON_TAB_ID\n";
 
 static const char *mc_cli_windowed[] = {
-    "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer", "screenshot-pane",
+    "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer",
     "send-ui-ime", "send-ui-keys", "send-ui-mouse", "send-mouse", "send-wheel", 0
 };
 
@@ -322,16 +364,26 @@ static int mc_cli(mc_req *q, mc_conn *c) {
     if (!*verb) { mc_buf_str(q->err, mc_cli_usage); q->rc = 2; return 1; }
     for (i = 0; mc_cli_windowed[i]; i++)
         if (!strcmp(verb, mc_cli_windowed[i])) {
-            mc_fail(q, "cli", "%s needs a window; this MiniCon cx build has no window backend yet (plan M3)", verb);
+            mc_fail(q, "cli", "%s is not in this MiniCon cx build yet (plan M3/M4)", verb);
             return 1;
         }
     if (mc_cli_opts(q, &o) < 0) return 1;
     if (!strcmp(verb, "list-tabs")) { mc_cli_list_tabs(q); return 1; }
     if (!strcmp(verb, "resize-window")) {
-        /* Rust takes the window's pixel size. With no window, this build takes the terminal
-           size in cells instead and applies it to every tab. */
+        /* Rust takes the window's pixel size (--width/--height); that needs the window. This
+           build also takes the terminal size in cells (--cols/--rows), window or not. */
         if (o.width || o.height) {
-            mc_fail(q, "cli", "resize-window --width/--height needs a window; this build has none yet (plan M3): use --cols N --rows N");
+            if (!mc_window_attached(&mc_h.win)) { mc_fail(q, "cli", "the window is detached; attach-gui first"); return 1; }
+            if (o.width < 1 || o.height < 1 || o.width > 65535 || o.height > 65535) {
+                mc_fail(q, "cli", "resize-window needs --width N --height N (1 to 65535)");
+                return 1;
+            }
+            mc_window_cells(&mc_h.win, (int)o.width, (int)o.height, &i, &mc_h.cols);
+            mc_h.rows = i;
+            mc_host_regrid();
+            mc_window_resize(&mc_h.win, (int)o.width, (int)o.height);
+            mc_buf_fmt(q->out, "{\n  \"width\": %ld,\n  \"height\": %ld,\n  \"cols\": %d,\n  \"rows\": %d\n}\n",
+                       o.width, o.height, mc_h.cols, mc_h.rows);
             return 1;
         }
         if (o.cols < 1 || o.rows < 1 || o.cols > 4096 || o.rows > 4096) {
@@ -339,17 +391,45 @@ static int mc_cli(mc_req *q, mc_conn *c) {
             return 1;
         }
         mc_h.cols = (int)o.cols; mc_h.rows = (int)o.rows;
-        for (i = 0; i < mc_h.ntabs; i++) mc_tab_resize(&mc_h.tabs[i], mc_h.rows, mc_h.cols);
+        mc_host_regrid();
+        if (mc_window_attached(&mc_h.win)) mc_window_resize(&mc_h.win, mc_h.win.paint.w, mc_h.win.paint.h);
         mc_buf_fmt(q->out, "{\n  \"cols\": %d,\n  \"rows\": %d\n}\n", mc_h.cols, mc_h.rows);
         return 1;
     }
     if (!strcmp(verb, "attach-gui")) {
-        /* No window backend in M1: every session already runs detached, so attaching changes
-           nothing and new-tab works without it. */
-        mc_buf_str(q->out, "{\n  \"attached\": false,\n  \"window\": \"none in this build\"\n}\n");
+        /* Sessions never depend on the window: without a display the host stays headless and
+           says why (new-tab and the rest work either way). */
+        char why[256];
+        if (mc_window_attach(&mc_h.win, "MiniCon", mc_h.rows, mc_h.cols, why, (int)sizeof why) < 0) {
+            mc_buf_str(q->out, "{\n  \"attached\": false,\n  \"window\": ");
+            mc_buf_jsonz(q->out, why);
+            mc_buf_str(q->out, "\n}\n");
+            return 1;
+        }
+        mc_buf_str(q->out, "{\n  \"attached\": true\n}\n");
         return 1;
     }
-    if (!strcmp(verb, "detach-gui")) { mc_buf_str(q->out, "{\n  \"detached\": true\n}\n"); return 1; }
+    if (!strcmp(verb, "detach-gui")) {
+        mc_window_detach(&mc_h.win);
+        mc_buf_str(q->out, "{\n  \"attached\": false\n}\n");
+        return 1;
+    }
+    if (!strcmp(verb, "screenshot-pane")) {
+        char why[512];
+        long ns = 0;
+        if (!o.output) { mc_fail(q, "cli", "screenshot-pane needs --output PATH"); return 1; }
+        if (!mc_window_attached(&mc_h.win)) { mc_fail(q, "cli", "the window is detached; attach-gui first"); return 1; }
+        if (!(t = mc_target(q, o.target))) return 1;
+        if (mc_window_screenshot(&mc_h.win, t->scr, t->id, o.output, &ns, why, (int)sizeof why) < 0) {
+            mc_fail(q, "cli", "%s", why);
+            return 1;
+        }
+        mc_buf_str(q->out, "{\n  \"path\": ");
+        mc_buf_jsonz(q->out, o.output);
+        mc_buf_fmt(q->out, ",\n  \"width\": %d,\n  \"height\": %d,\n  \"encode_ns\": %ld\n}\n",
+                   mc_h.win.paint.w, mc_h.win.paint.h, ns);
+        return 1;
+    }
     if (!strcmp(verb, "close-window")) {
         mc_buf_str(q->out, "{\n  \"closing\": true\n}\n");
         mc_h.closing = 1;
@@ -711,6 +791,7 @@ static void mc_host_shutdown(void) {
     for (i = 0; i < MC_MAX_CONNS; i++)
         if (mc_h.conns[i].fd >= 0) { sy_close(mc_h.conns[i].fd); mc_buf_free(&mc_h.conns[i].in); free(mc_h.conns[i].wait_text); }
     while (mc_h.ntabs) mc_host_close_tab(mc_h.tabs[mc_h.ntabs - 1].id);
+    mc_window_detach(&mc_h.win);
     mc_ws_free(&mc_h.ws);
     if (mc_h.listen_fd >= 0) { sy_close(mc_h.listen_fd); if (!mc_h.pipe) sy_unlink(mc_h.sock_path); }
 }
@@ -721,8 +802,8 @@ static void mc_host_on_term(int sig) { (void)sig; mc_host_stop = 1; }
 /* Run the host. ARGV is the first tab's program; SHELL_ARGV what new-tab starts. */
 int mc_host_run(const char *control, char **argv, char **shell_argv, const char *cwd, int rows, int cols,
                 const char *snapshot, const char *self) {
-    static sy_pollfd_t pf[1 + MC_MAX_CONNS + MC_MAX_TABS];
-    static int pf_kind[1 + MC_MAX_CONNS + MC_MAX_TABS], pf_ix[1 + MC_MAX_CONNS + MC_MAX_TABS];
+    static sy_pollfd_t pf[2 + MC_MAX_CONNS + MC_MAX_TABS];
+    static int pf_kind[2 + MC_MAX_CONNS + MC_MAX_TABS], pf_ix[2 + MC_MAX_CONNS + MC_MAX_TABS];
     char err[600];
     int i;
     memset(&mc_h, 0, sizeof mc_h);
@@ -759,10 +840,12 @@ int mc_host_run(const char *control, char **argv, char **shell_argv, const char 
                 pf[n].events = (short)(SY_POLLIN | (mc_h.tabs[i].out.n ? SY_POLLOUT : 0));
                 pf_kind[n] = 2; pf_ix[n] = mc_h.tabs[i].id; n++;
             }
+        if (mc_window_attached(&mc_h.win)) { pf[n].fd = mc_window_fd(&mc_h.win); pf[n].events = SY_POLLIN; pf_kind[n] = 3; n++; }
         r = sy_poll(pf, n, wait_ms);
         if (r < 0 && r != -EINTR) { fprintf(stderr, "minicon: poll failed: %s\n", strerror(-r)); break; }
         for (i = 0; i < n && r > 0; i++) {
             if (!pf[i].revents) continue;
+            if (pf_kind[i] == 3) continue;   /* window events are drained below every turn */
             if (pf_kind[i] == 0) mc_host_accept();
             else if (pf_kind[i] == 1) { if (mc_h.conns[pf_ix[i]].fd == pf[i].fd) mc_conn_read(&mc_h.conns[pf_ix[i]]); }
             else {
@@ -773,7 +856,9 @@ int mc_host_run(const char *control, char **argv, char **shell_argv, const char 
                     if (mc_tab_pump(t) < 0) { sy_close(t->master); t->master = -1; }
             }
         }
+        mc_host_window_events();
         for (i = 0; i < mc_h.ntabs; i++) { mc_tab_flush(&mc_h.tabs[i]); mc_tab_reap(&mc_h.tabs[i]); }
+        mc_host_present();
         now = sy_now_ms();
         for (i = 0; i < MC_MAX_CONNS; i++)
             if (mc_h.conns[i].fd >= 0 && mc_h.conns[i].waiting) mc_conn_check_wait(&mc_h.conns[i], now);

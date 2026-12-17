@@ -74,6 +74,11 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
             --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
             --dir "$RUNNER_TEMP/parity-cx" cx/tests/parity/cases/*.case cx/tests/parity/cases-cx/*.case
+      - name: Window cases against the cx build (M3, X11 under Xvfb)
+        run: |
+          xvfb-run -a "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-cx-lnx-x86_64" \
+            --dir "$RUNNER_TEMP/parity-gui" cx/tests/parity/cases-gui/*.case
       - name: VT trace corpus against the cx build
         run: |
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \

@@ -13,4 +13,4 @@ has "cols": 100
 has "rows": 30
 cli resize-window --width 800 --height 600
 rc 2
-has needs a window
+has the window is detached; attach-gui first

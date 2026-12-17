@@ -58,8 +58,13 @@ cx.com cx/tests/parity.cx -- --bin /tmp/minicon-cx --dir /tmp/pv --cx --vt cx/te
 ```
 
 `--cx` compares the traces in `cx-deviations.tsv` with `expected-cx/` and reports `known-gaps.tsv`
-traces as KNOWN. The M1 build has no window: `attach-gui` answers `"attached": false` and
-`new-tab` works without it; window verbs (`screenshot-pane`, `send-ui-*`, ...) refuse.
+traces as KNOWN. Window (M3, X11 only so far): `attach-gui` opens it when a display is reachable
+(else answers `"attached": false` with the reason, and every session keeps running headless);
+`detach-gui` closes it; `screenshot-pane --output PATH` writes the presented frame as a PNG;
+`resize-window --width/--height` takes pixels with a window, `--cols/--rows` always. Keys typed in
+the window go to the active tab. Fonts: `MINICON_FONT`, then DejaVu Sans Mono and the usual
+system paths. Window cases: `xvfb-run -a cx.com cx/tests/parity.cx -- --bin B cx/tests/parity/cases-gui/*.case`.
+`send-ui-*`, `send-mouse`, `send-wheel`, `ui-snapshot` and `perf-stats` still refuse.
 Tabs open their pty slave with `sy_pty_slave` (O_NOCTTY, G23), so a host started as a session
 leader (`setsid minicon ...`) keeps no controlling terminal.
 

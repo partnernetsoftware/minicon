@@ -27,6 +27,7 @@ typedef struct {
     int cur_row, cur_col, cur_shown; /* where the cursor was last painted */
     int full;                   /* repaint every row next time */
     long rows_painted, frames;
+    unsigned char *mark;        /* rows painted since the presenter last cleared them */
 } mc_paint;
 
 static const uint32_t mc_paint_std_ansi[16] = {
@@ -103,20 +104,27 @@ void mc_paint_init(mc_paint *p, fg_set *fonts, int size_px) {
 
 void mc_paint_free(mc_paint *p) {
     mm_free(p->px);
+    mm_free(p->mark);
     p->px = 0;
+    p->mark = 0;
 }
 
 /* Size the framebuffer for ROWS x COLS cells; everything is repainted next. 0 or -ENOMEM. */
 int mc_paint_size(mc_paint *p, int rows, int cols) {
     long n;
     uint32_t *px;
+    unsigned char *mark;
     if (rows < 1 || cols < 1) return -EINVAL;
     if (rows == p->rows && cols == p->cols && p->px) return 0;
     n = (long)rows * p->cell_h * cols * p->cell_w;
     px = mm_alloc((size_t)n * sizeof *px);
-    if (!px) return -ENOMEM;
+    mark = mm_alloc((size_t)rows);
+    if (!px || !mark) { mm_free(px); mm_free(mark); return -ENOMEM; }
+    memset(mark, 1, (size_t)rows);
     mm_free(p->px);
+    mm_free(p->mark);
     p->px = px;
+    p->mark = mark;
     p->rows = rows;
     p->cols = cols;
     p->w = cols * p->cell_w;
@@ -210,6 +218,7 @@ int mc_paint_screen(mc_paint *p, vt_screen *s) {
         int cursor_row = moved && ((p->cur_shown && r == p->cur_row) || (show && r == cr));
         if (p->full || vt_screen_dirty(s, r) || cursor_row) {
             mc_paint_row(p, s, r);
+            p->mark[r] = 1;
             n++;
             if (show && r == cr) mc_paint_cursor(p, s, cr, cc);
         }

@@ -1,0 +1,18 @@
+# M3 T3.3/T3.6: resize-window in pixels reaches the child as cells (Rust: controlled_resize_*).
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+has "attached": true
+cli resize-window --width 500 --height 300
+rc 0
+has "width": 500
+cli send-text "stty size | sed 's/ /x/; s/^/SIZE_/'\r"
+cli capture-pane
+poll 5000 SIZE_
+cli list-tabs
+lacks "cols": 80,
+cli resize-window --cols 100 --rows 30
+rc 0
+cli send-text "stty size | sed 's/ /x/; s/^/NEW_/'\r"
+cli capture-pane
+poll 5000 NEW_30x100

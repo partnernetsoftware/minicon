@@ -1,0 +1,27 @@
+# M3 T3.5/T3.6 on X11 (run under Xvfb). Rust: controlled_screenshot_produces_a_valid_nonempty_png,
+# screenshot-pane answers path/width/height/encode_ns; detached, it refuses like Rust.
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+has "attached": true
+cli send-text "echo SHOT_$((40+2))\r"
+cli capture-pane
+poll 5000 SHOT_42
+cli screenshot-pane --output {dir}/shot.png
+rc 0
+has "path":
+has "width":
+has "encode_ns":
+exists {dir}/shot.png
+cli screenshot-pane --output {dir}/missing-dir/shot.png
+rc 2
+has write screenshot
+cli detach-gui
+rc 0
+has "attached": false
+cli screenshot-pane --output {dir}/shot2.png
+rc 2
+has the window is detached; attach-gui first
+absent {dir}/shot2.png
+cli capture-pane
+has SHOT_42
