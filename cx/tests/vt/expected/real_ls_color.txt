@@ -1,0 +1,24 @@
+drwxr-xr-x   5 root root  4096 Nov 20 10:56 alsa
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 application-registry
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 applications
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 apport
+drwxr-xr-x   8 root root  4096 Nov 20 10:56 autoconf
+drwxr-xr-x   4 root root  4096 Nov 20 10:56 automake-1.16
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 base-files
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 base-passwd
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 bash-completion
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 binfmts
+drwxr-xr-x   5 root root  4096 Nov 20 10:56 bison
+drwxr-xr-x  60 root root  4096 Nov 20 10:56 bug
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 build-essential
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 ca-certificates
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 ca-certificates-java
+drwxr-xr-x   5 root root  4096 Nov 20 10:56 clang
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 cmake
+drwxr-xr-x   6 root root  4096 Nov 20 10:56 cmake-3.28
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 common-licenses
+drwxr-xr-x   6 root root  4096 Nov 20 10:56 dbus-1
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 debconf
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 debhelper
+
+

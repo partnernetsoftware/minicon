@@ -23,6 +23,8 @@ Rules for this directory:
 | `tests/parity.cx` | parity driver: runs case scripts against any MiniCon binary through `minicon cli` |
 | `tests/parity/cases/*.case` | ported cases (`s*` headless, `g*` need an attached window) |
 | `tests/parity-cases.tsv` | every Rust product test, its first cx milestone and its ported case |
+| `tests/vt/traces.tsv`, `traces/*.raw`, `expected/*.txt` | VT trace corpus: raw PTY bytes (32 synthetic escape-family traces, 7 recorded real programs) and the Rust 0.2.26 `capture-pane` dump of each |
+| `bench/baseline.tsv` | Rust 0.2.26 RSS / flood / resize numbers the cx build is reported against |
 
 ## Run the parity driver
 
@@ -33,6 +35,10 @@ pointing at a cx-pkgs checkout of the pinned commit:
 cx.com cx/tests/parity.cx -- --bin <minicon binary> \
   --wrap xvfb-run --wrap -a --dir /tmp/minicon-parity cx/tests/parity/cases/*.case
 ```
+
+VT corpus: add `--vt cx/tests/vt` (and `--record` to rewrite `expected/` from a
+build; record only from the Rust build). Each trace is the tab's only program
+(`/bin/cat` of the raw file) and its final screen is compared byte for byte.
 
 `--wrap` prefixes the host start (Linux CI needs a display for GUI-tagged cases).
 Exit 0 means every case passed. CI: `.github/workflows/cx-parity.yml`.

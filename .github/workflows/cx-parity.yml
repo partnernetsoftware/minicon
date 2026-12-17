@@ -47,3 +47,8 @@ jobs:
           "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
             --bin "$RUNNER_TEMP/minicon-0.2.26-linux-x86_64/minicon" \
             --wrap xvfb-run --wrap -a --dir "$RUNNER_TEMP/parity" cx/tests/parity/cases/*.case
+      - name: VT trace corpus against Rust 0.2.26
+        run: |
+          "$RUNNER_TEMP/cx.com" cx/tests/parity.cx -- \
+            --bin "$RUNNER_TEMP/minicon-0.2.26-linux-x86_64/minicon" \
+            --wrap xvfb-run --wrap -a --dir "$RUNNER_TEMP/parity-vt" --vt cx/tests/vt

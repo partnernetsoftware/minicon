@@ -1,0 +1,40 @@
+# name	cols	rows	description
+sgr_basic	80	24	SGR colors and attributes on plain text
+sgr_256_truecolor	80	24	256-color and 24-bit SGR
+cup_absolute	80	24	CUP to fixed cells overwrites in place
+cursor_relative	80	24	CUU/CUD/CUF/CUB and CR/LF
+erase_line	80	24	EL 0/1/2
+erase_display	80	24	ED 0/1 and 2
+insert_delete_chars	80	24	ICH/DCH/ECH
+insert_delete_lines	80	24	IL/DL inside the screen
+scroll_region	80	24	DECSTBM region scrolling with LF and RI
+scroll_up_down	80	24	SU/SD whole screen
+autowrap	80	24	long line wraps at the right margin
+nowrap_decawm	80	24	DECAWM off keeps writing at the last column
+tabs	80	24	default tab stops, HTS and TBC
+alt_screen_restore	80	24	alt screen in and out restores the main screen
+alt_screen_left_on	80	24	trace ends inside the alt screen
+save_restore_cursor	80	24	DECSC/DECRC and CSI s/u
+cjk_wide	80	24	CJK double-width cells and wrap of a wide char at the margin
+emoji	80	24	emoji presentation and ZWJ sequences
+combining	80	24	combining marks attach to the previous cell
+box_drawing	80	24	line drawing via DEC special graphics and UTF-8
+osc_title	80	24	OSC 0/2 titles are not printed
+osc8_hyperlink	80	24	OSC 8 hyperlinks show only their text
+bracketed_paste_modes	80	24	private modes that must not print
+dsr_cpr_query	80	24	device status queries produce no screen text
+reverse_index_top	80	24	RI at the top scrolls down
+backspace_overstrike	80	24	BS then overwrite
+cr_overwrite_progress	80	24	progress bar redraw with CR
+long_output_scrollback	80	24	300 lines push older lines into scrollback
+invalid_utf8	80	24	malformed UTF-8 becomes replacement characters
+c1_and_controls	80	24	C0 controls BEL/VT/FF/SO/SI
+decaln_screen_test	80	24	DECALN fills the screen with E
+rep_and_dch_wide	80	24	REP repeats and DCH over a wide char
+real_ls_color	80	24	recorded: ls --color=always -la /usr/share (TERM=xterm-256color, util-linux script)
+real_vim	80	24	recorded: vim -u NONE with line numbers, redraw, quit (enters and leaves the alt screen)
+real_vim_left_open	80	24	recorded: vim -u NONE with line numbers, cut off by timeout while open
+real_less	80	24	recorded: less -R on 200 lines, cut off by timeout while open
+real_top	80	24	recorded: top -b -n1 | head -20
+real_top_interactive	80	24	recorded: interactive top for 1 s at 0.3 s refresh
+real_nano	80	24	recorded: nano on 200 lines, cut off by timeout while open

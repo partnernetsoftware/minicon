@@ -1,0 +1,31 @@
+total 560
+drwxr-xr-x 125 root root  4096 Jan  2  1980 [0m[01;34m.[0m
+drwxr-xr-x  12 root root  4096 Jan  2  1980 [01;34m..[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mImageMagick-6[0m
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 [01;34mPackageKit[0m
+drwxr-xr-x   4 root root  4096 Nov 20 10:56 [01;34mX11[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34maclocal[0m
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 [01;34maclocal-1.16[0m
+drwxr-xr-x   5 root root  4096 Nov 20 10:56 [01;34malsa[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mapplication-registry[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mapplications[0m
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 [01;34mapport[0m
+drwxr-xr-x   8 root root  4096 Nov 20 10:56 [01;34mautoconf[0m
+drwxr-xr-x   4 root root  4096 Nov 20 10:56 [01;34mautomake-1.16[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mbase-files[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mbase-passwd[0m
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 [01;34mbash-completion[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mbinfmts[0m
+drwxr-xr-x   5 root root  4096 Nov 20 10:56 [01;34mbison[0m
+drwxr-xr-x  60 root root  4096 Nov 20 10:56 [01;34mbug[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mbuild-essential[0m
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 [01;34mca-certificates[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mca-certificates-java[0m
+drwxr-xr-x   5 root root  4096 Nov 20 10:56 [01;34mclang[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mcmake[0m
+drwxr-xr-x   6 root root  4096 Nov 20 10:56 [01;34mcmake-3.28[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mcommon-licenses[0m
+drwxr-xr-x   6 root root  4096 Nov 20 10:56 [01;34mdbus-1[0m
+drwxr-xr-x   2 root root  4096 Nov 20 10:56 [01;34mdebconf[0m
+drwxr-xr-x   3 root root  4096 Nov 20 10:56 [01;34mdebhelper[0m
+

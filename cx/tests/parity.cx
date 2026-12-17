@@ -5,6 +5,10 @@
  * is the user-facing `minicon cli` surface, not the internal wire format.
  *
  * Usage: cx.com cx/tests/parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] CASE...
+ *        cx.com cx/tests/parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] --vt DIR [--record]
+ *   --vt    Replay every trace in DIR/traces.tsv (DIR/traces/NAME.raw written by `cat` as the
+ *           tab's only program) and compare capture-pane with DIR/expected/NAME.txt.
+ *   --record  Write DIR/expected/NAME.txt instead of comparing (do this with the Rust build).
  *   --bin   MiniCon binary under test.
  *   --wrap  Prefix for starting the host (repeatable), e.g. --wrap xvfb-run --wrap -a.
  *   --dir   Scratch directory (created 0700; on Unix the private control socket lives there,
@@ -304,14 +308,108 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
     return ok;
 }
 
+/* Read all of PATH into a malloc'd NUL-terminated buffer; length in *LEN, or 0. */
+static char *slurp(const char *path, long *len) {
+    FILE *f = fopen(path, "rb");
+    char *b;
+    long n;
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    b = malloc(n + 1);
+    if (b && fread(b, 1, n, f) != (size_t)n) { free(b); b = 0; }
+    fclose(f);
+    if (b) { b[n] = 0; if (len) *len = n; }
+    return b;
+}
+
+/* Replay one trace; 0 pass, -1 fail with WHY. */
+static int vt_one(const char *dir, const char *name, const char *cols, const char *rows,
+                  int record, char *why, int cap) {
+    char raw[1024], exp[1024];
+    char *st[8], *lt[] = {"list-tabs"}, *cp[] = {"capture-pane"};
+    long t0, n = 0;
+    int ok = 0;
+    snprintf(raw, sizeof raw, "%s/traces/%s.raw", dir, name);
+    snprintf(exp, sizeof exp, "%s/expected/%s.txt", dir, name);
+    st[0] = "--cols"; st[1] = (char *)cols; st[2] = "--rows"; st[3] = (char *)rows;
+    /* Unix only for now: Windows replay needs a byte-exact `cat` (W cases, plan T0.2). */
+    st[4] = "-e"; st[5] = "/bin/cat"; st[6] = raw; st[7] = 0;
+    if (start_host(st, 7, why, cap)) { stop_host(); return -1; }
+    t0 = sy_now_ms();
+    for (;;) {
+        run_cli(lt, 1);
+        if (strstr(g_out, "\"child_exit_code\": 0")) break;
+        if (sy_now_ms() - t0 > 10000) { snprintf(why, cap, "cat did not finish: %.200s", g_out); ok = -1; break; }
+        sy_sleep_ms(50);
+    }
+    if (!ok) {
+        sy_sleep_ms(200);
+        run_cli(cp, 1);
+        if (g_rc != 0) { snprintf(why, cap, "capture-pane rc %d: %.200s", g_rc, g_out); ok = -1; }
+    }
+    if (!ok && record) {
+        FILE *w = fopen(exp, "wb");
+        if (!w || fwrite(g_out, 1, strlen(g_out), w) != strlen(g_out)) { snprintf(why, cap, "cannot write %s", exp); ok = -1; }
+        if (w) fclose(w);
+    } else if (!ok) {
+        char *want = slurp(exp, &n);
+        if (!want) { snprintf(why, cap, "no expected dump %s", exp); ok = -1; }
+        else if (strcmp(want, g_out)) {
+            long k = 0;
+            while (want[k] && want[k] == g_out[k]) k++;
+            snprintf(why, cap, "differs at byte %ld: want \"%.40s\" got \"%.40s\"", k, want + k, g_out + k);
+            ok = -1;
+        }
+        free(want);
+    }
+    stop_host();
+    return ok;
+}
+
+static int vt_run(const char *dir, int record) {
+    char man[1024], line[1024];
+    FILE *f;
+    int failed = 0, passed = 0;
+    snprintf(man, sizeof man, "%s/traces.tsv", dir);
+    if (record) { char e[1024]; snprintf(e, sizeof e, "%s/expected", dir); sy_mkdir_all(e, 0755); }
+    f = fopen(man, "r");
+    if (!f) { fprintf(stderr, "cannot open %s\n", man); return 2; }
+    while (fgets(line, sizeof line, f)) {
+        char *name, *cols, *rows, why[1024];
+        if (line[0] == '#' || line[0] == '\n') continue;
+        name = strtok(line, "\t\n"); cols = strtok(0, "\t\n"); rows = strtok(0, "\t\n");
+        if (!name || !cols || !rows) continue;
+        why[0] = 0;
+        if (vt_one(dir, name, cols, rows, record, why, sizeof why) == 0) {
+            printf("VT %s %s\n", name, record ? "RECORDED" : "PASS");
+            passed++;
+        } else {
+            printf("VT %s FAIL %s\n", name, why);
+            failed++;
+        }
+        fflush(stdout);
+    }
+    fclose(f);
+    printf("VT failed=%d passed=%d\n", failed, passed);
+    return failed != 0;
+}
+
 int main(int argc, char **argv) {
-    int i, failed = 0, passed = 0;
+    int i, failed = 0, passed = 0, record = 0;
+    char *vt = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--")) continue;
         if (!strcmp(argv[i], "--bin") && i + 1 < argc) { g_bin = argv[++i]; continue; }
         if (!strcmp(argv[i], "--dir") && i + 1 < argc) { g_dir = argv[++i]; continue; }
         if (!strcmp(argv[i], "--wrap") && i + 1 < argc && g_nwrap < 16) { g_wrap[g_nwrap++] = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--vt") && i + 1 < argc) { vt = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--record")) { record = 1; continue; }
         break;
+    }
+    if (g_bin && vt) {
+        sy_mkdir_all(g_dir, 0700);
+        snprintf(g_ep, sizeof g_ep, "unix:%s/control.sock", g_dir);
+        return vt_run(vt, record);
     }
     if (!g_bin || i >= argc) {
         fprintf(stderr, "usage: parity.cx -- --bin PATH [--wrap PROG]... [--dir DIR] CASE...\n");

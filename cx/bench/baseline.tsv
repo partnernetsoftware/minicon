@@ -1,5 +1,5 @@
 # Rust MiniCon baseline for the cx rewrite (plan T0.5). One row per measurement.
-# Host: cloud container, Linux x86_64, 4 vCPU Xeon 2.1 GHz, Xvfb 1280x1024 display, 2026-12-17.
+# Host: cloud container, Linux x86_64, 4 vCPU Xeon 2.1 GHz, xvfb-run default display, 2026-12-17.
 # Binary: released minicon 0.2.26 linux-x86_64. Host started as
 #   xvfb-run -a minicon --headless --control unix:DIR/c.sock --cols 120 --rows 40 -e /bin/sh
 # RSS is VmRSS of the minicon process itself (not xvfb-run). Flood = in the tab:
