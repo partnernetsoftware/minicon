@@ -71,7 +71,7 @@ jobs:
   # The cx MiniCon on macOS (M1 covers Linux and macOS). No Rust run here: the Rust
   # cases above already pin the expected behaviour.
   cx-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
