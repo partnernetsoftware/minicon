@@ -668,7 +668,6 @@ int mc_host_run(const char *control, char **argv, char **shell_argv, const char 
     if (self) sy_setenv("MINICON_BIN", self, 1);
     snprintf(err, sizeof err, "%d", (int)sy_pid());
     sy_setenv("MINICON_INSTANCE_ID", err, 1);
-    if (!sy_env_or("TERM", 0)) sy_setenv("TERM", "xterm-256color", 1);
     if (mc_host_new_tab(0, argv, err, (int)sizeof err) < 0) {
         fprintf(stderr, "minicon: cmd_spawn_failed: %s\n", err);
         mc_host_shutdown();

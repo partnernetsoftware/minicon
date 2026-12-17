@@ -1,0 +1,13 @@
+# Rust: src/main.rs load_config + apply_startup_size + the child environment (terminal.rs spawn):
+# minicon.json in $MINICON_CONFIG_DIR sizes the first tab, and its validated `term` is the child's
+# TERM, with COLORTERM=truecolor. A hand-edited key the product does not know is ignored.
+write {dir}/minicon.json {"cols":100,"rows":30,"term":"xterm-direct","future":{"x":[1]}}
+env MINICON_CONFIG_DIR {dir}
+start -e /bin/sh
+cli list-tabs
+has "cols": 100
+has "rows": 30
+cli send-text "echo T_$TERM C_$COLORTERM; stty size | sed 's/ /x/; s/^/SIZE_/'\r"
+cli capture-pane
+poll 5000 SIZE_30x100
+has T_xterm-direct C_truecolor

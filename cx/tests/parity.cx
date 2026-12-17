@@ -33,6 +33,7 @@
  *   fast MS              the last cli/run/wrun finished within MS milliseconds
  *   write PATH TEXT      create PATH holding TEXT (escapes decoded)
  *   exists PATH          PATH exists
+ *   env NAME VALUE       set NAME for hosts started later in this case (unset when the case ends)
  *   absent PATH          PATH does not exist
  *   sleep MS             pause
  *   stop                 close the host (close-window, then kill its process group)
@@ -43,6 +44,7 @@
 #pragma cx use sys.proc
 #pragma cx use sys.fs
 #pragma cx use sys.time
+#pragma cx use sys.env
 
 enum { MAXA = 64, OUTCAP = 1 << 20 };
 
@@ -222,7 +224,8 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
     FILE *f = fopen(path, "r");
     char line[4096], copy[4096];
     char *av[MAXA];
-    int ln = 0, n, ok = 0;
+    int ln = 0, n, ok = 0, ne = 0;
+    char envn[8][64];
     if (!f) { snprintf(why, cap, "cannot open"); return -1; }
     while (fgets(line, sizeof line, f)) {
         size_t L = strlen(line);
@@ -297,6 +300,13 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
                 snprintf(why, cap, "%s %s", want ? "missing" : "unexpected", pth);
                 ok = -1; break;
             }
+        } else if (!strcmp(av[0], "env")) {
+            /* env NAME VALUE: set for the host started after it; unset again when the case ends */
+            char *v;
+            if (n < 2 || ne >= 8) { snprintf(why, cap, "env needs NAME [VALUE]"); ok = -1; break; }
+            v = expand(rest(rest(copy)));
+            snprintf(envn[ne], sizeof envn[ne], "%s", av[1]);
+            sy_setenv(envn[ne++], v, 1);
         } else if (!strcmp(av[0], "sleep")) {
             sy_sleep_ms(n > 1 ? atol(av[1]) : 0);
         } else if (!strcmp(av[0], "stop")) {
@@ -308,6 +318,7 @@ static int run_case(const char *path, int *fail_line, char *why, int cap) {
     }
     fclose(f);
     stop_host();
+    while (ne > 0) sy_unsetenv(envn[--ne]);
     return ok;
 }
 

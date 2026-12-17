@@ -1,0 +1,498 @@
+/* cx/src/config.cx: the preferences file minicon.json (plan T1.6; port of Rust src/main.rs
+ * config_path / load_config / config_from_bytes / config_document / write_config_to,
+ * crates/minicon-core/src/json.rs parse_config / parse_finite_decimal / to_vec_pretty and
+ * src/web_preferences.rs normalize_proxy_options, all at 0.2.26).
+ *
+ * Reading has two layers, as in Rust:
+ *   mc_config_parse       the codec: JSON shape only. Any malformed input, a duplicate key at any
+ *                         level, a wrong-typed known key, or a limit (4 MiB input, depth 32, 65536
+ *                         values, 256 fields per object, 1 MiB per string, 256 proxy options) fails
+ *                         the whole document. Unknown keys are skipped. null means absent.
+ *   mc_config_from_bytes  the product: a failed parse is all defaults; then ids this build does not
+ *                         ship (theme, language, backend), an unusable term, and invalid or repeated
+ *                         proxy options are dropped one by one, keeping the rest of the file.
+ * Writing (mc_config_document) is Rust's pretty form byte for byte: 2-space indent, "key": value,
+ * keys in a fixed order, absent keys omitted, font_size as Rust's f64 Display (shortest digits that
+ * read back, never an exponent). A Rust-written file therefore reads and writes back unchanged.
+ *
+ * Strings keep their byte length (a JSON "\u0000" is a real NUL in Rust's String too). */
+#pragma cx use mc.buf
+#pragma cx use json.json
+#pragma cx use text.utf8
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use mem.heap
+
+enum {
+    MC_CFG_MAX_INPUT = 4 * 1024 * 1024,
+    MC_CFG_MAX_DEPTH = 32,
+    MC_CFG_MAX_NODES = 65536,
+    MC_CFG_MAX_FIELDS = 256,
+    MC_CFG_MAX_STRING = 1024 * 1024,
+    MC_CFG_MAX_ARRAY_ITEMS = 256,
+    MC_CFG_MAX_PROXY_OPTIONS = 8
+};
+
+/* An optional string: p == 0 is absent. p is NUL-terminated; n is the byte length. */
+typedef struct { char *p; long n; } mc_ostr;
+
+typedef struct {
+    int has_font_size; double font_size;
+    int has_cols; int cols;
+    int has_rows; int rows;
+    mc_ostr theme, language, notes, term, backend;
+    mc_ostr http_proxy, https_proxy, no_proxy;   /* browser.http_proxy / https_proxy / no_proxy */
+    mc_ostr *proxy_options; long n_proxy_options; /* browser.proxy_options */
+} mc_config;
+
+void mc_ostr_clear(mc_ostr *s) { free(s->p); s->p = 0; s->n = 0; }
+
+int mc_ostr_set(mc_ostr *s, const char *p, long n) {
+    char *d = (char *)malloc((size_t)n + 1);
+    if (!d) return -1;
+    if (n) memcpy(d, p, (size_t)n);
+    d[n] = 0;
+    free(s->p);
+    s->p = d; s->n = n;
+    return 0;
+}
+
+static int mc_ostr_is(const mc_ostr *s, const char *z) {
+    return s->p && (long)strlen(z) == s->n && memcmp(s->p, z, (size_t)s->n) == 0;
+}
+
+void mc_config_init(mc_config *c) { memset(c, 0, sizeof *c); }
+
+void mc_config_free(mc_config *c) {
+    long i;
+    mc_ostr_clear(&c->theme); mc_ostr_clear(&c->language); mc_ostr_clear(&c->notes);
+    mc_ostr_clear(&c->term); mc_ostr_clear(&c->backend); mc_ostr_clear(&c->http_proxy);
+    mc_ostr_clear(&c->https_proxy); mc_ostr_clear(&c->no_proxy);
+    for (i = 0; i < c->n_proxy_options; i++) mc_ostr_clear(&c->proxy_options[i]);
+    free(c->proxy_options);
+    mc_config_init(c);
+}
+
+/* Append a copy of P[0..N) to C's proxy options. */
+int mc_config_add_option_raw(mc_config *c, const char *p, long n) {
+    mc_ostr *g = (mc_ostr *)realloc(c->proxy_options, (size_t)(c->n_proxy_options + 1) * sizeof(mc_ostr));
+    if (!g) return -1;
+    c->proxy_options = g;
+    g[c->n_proxy_options].p = 0; g[c->n_proxy_options].n = 0;
+    if (mc_ostr_set(&g[c->n_proxy_options], p, n)) return -1;
+    c->n_proxy_options++;
+    return 0;
+}
+
+/* ---- numbers ---- */
+
+static int mc_isdig(char c) { return c >= '0' && c <= '9'; }
+
+/* Rust parse_finite_decimal, step for step (18 significant digits kept, then repeated *10 or /10),
+   so a value reads back to the same double Rust gets. 1 with *OUT set, 0 when not a finite decimal. */
+int mc_parse_finite_decimal(const char *s, long n, double *out) {
+    long i = 0, start;
+    int neg = n > 0 && s[0] == '-', saw = 0, frac = 0, eneg;
+    unsigned long long sig = 0;
+    unsigned long sd = 0, kept = 0, fd = 0;
+    long ee = 0, ex, k;
+    double v;
+    if (neg) i = 1;
+    if (i == n) return 0;
+    while (i < n) {
+        char c = s[i];
+        if (mc_isdig(c)) {
+            unsigned d = (unsigned)(c - '0');
+            saw = 1;
+            if (frac) fd++;
+            if (sd != 0 || d != 0) {
+                sd++;
+                if (kept < 18) { sig = sig * 10 + d; kept++; }
+            }
+            i++;
+        } else if (c == '.' && !frac) {
+            frac = 1; i++;
+            if (!(i < n && mc_isdig(s[i]))) return 0;
+        } else break;
+    }
+    if (!saw) return 0;
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        eneg = i < n && s[i] == '-';
+        if (eneg || (i < n && s[i] == '+')) i++;
+        start = i;
+        while (i < n && mc_isdig(s[i])) {
+            ee = ee * 10 + (s[i] - '0');
+            if (ee > 10000) ee = 10000;
+            i++;
+        }
+        if (i == start) return 0;
+        if (eneg) ee = -ee;
+    }
+    if (i != n) return 0;
+    if (sig == 0) { *out = neg ? -0.0 : 0.0; return 1; }
+    ex = ee - (long)fd + (long)(sd - kept);
+    if (ex > 308) return 0;
+    if (ex < -400) { *out = neg ? -0.0 : 0.0; return 1; }
+    v = (double)sig;
+    if (ex >= 0) {
+        for (k = 0; k < ex; k++) v *= 10.0;
+    } else {
+        for (k = ex; k < 0; k++) { v /= 10.0; if (v == 0.0) break; }
+    }
+    if (neg) v = -v;
+    if (v != v || v - v != 0.0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* Rust's `{}` of a finite f64: the shortest digits that read back (taken from pkgs/json's
+   writer), laid out without an exponent; -0 is "-0". */
+void mc_fmt_f64(mc_buf *b, double v) {
+    unsigned char t[64];
+    char dg[40];
+    long n, i, nd = 0, x = 0, kpos;
+    int neg = 0, xneg = 0;
+    js_val *num;
+    if (v == 0.0) { mc_buf_str(b, 1.0 / v < 0 ? "-0" : "0"); return; }
+    num = js_mk_num(v);
+    n = num ? js_emit(num, t, (long)sizeof t) : -1;
+    js_free(num);
+    if (n <= 0) { b->oom = 1; return; }
+    for (i = 0; i < n && t[i] != 'e'; i++) ;
+    if (i == n) { mc_buf_put(b, t, n); return; }
+    /* d[.ddd]e(+|-)N from the JavaScript form: rebuild it as plain decimal. */
+    for (i = 0; i < n && t[i] != 'e'; i++) {
+        if (t[i] == '-') neg = 1;
+        else if (mc_isdig((char)t[i]) && nd < (long)sizeof dg) dg[nd++] = (char)t[i];
+    }
+    i++;
+    if (i < n && (t[i] == '-' || t[i] == '+')) { xneg = t[i] == '-'; i++; }
+    while (i < n) x = x * 10 + (t[i++] - '0');
+    if (xneg) x = -x;
+    kpos = x + 1;   /* digits before the decimal point */
+    if (neg) mc_buf_ch(b, '-');
+    if (kpos >= nd) {
+        mc_buf_put(b, dg, nd);
+        for (i = nd; i < kpos; i++) mc_buf_ch(b, '0');
+    } else if (kpos <= 0) {
+        mc_buf_str(b, "0.");
+        for (i = kpos; i < 0; i++) mc_buf_ch(b, '0');
+        mc_buf_put(b, dg, nd);
+    } else {
+        mc_buf_put(b, dg, kpos);
+        mc_buf_ch(b, '.');
+        mc_buf_put(b, dg + kpos, nd - kpos);
+    }
+}
+
+/* ---- the codec ---- */
+
+/* Rust's structural limits on the parsed tree: a container at nesting level LEVEL (the root is 1)
+   may hold members only up to level 32; objects hold at most 256 fields and no repeated key
+   (compared after unescaping); no string or key over 1 MiB. pkgs/json already enforced the
+   65536-value cap and, with max_depth 33, any deeper nesting. */
+static int mc_cfg_shape_ok(const js_val *v, int level) {
+    long i, j, n = js_len(v);
+    int obj = js_kind(v) == JS_OBJ;
+    if (n > 0 && level > MC_CFG_MAX_DEPTH) return 0;
+    if (obj && n > MC_CFG_MAX_FIELDS) return 0;
+    for (i = 0; i < n; i++) {
+        const js_val *ch = js_at(v, i);
+        if (obj) {
+            long kl = v->klens[i];
+            if (kl > MC_CFG_MAX_STRING) return 0;
+            for (j = 0; j < i; j++)
+                if (v->klens[j] == kl && memcmp(v->keys[j], v->keys[i], (size_t)kl) == 0) return 0;
+        }
+        if (js_kind(ch) == JS_STR && js_str_len(ch) > MC_CFG_MAX_STRING) return 0;
+        if ((js_kind(ch) == JS_OBJ || js_kind(ch) == JS_ARR) && !mc_cfg_shape_ok(ch, level + 1)) return 0;
+    }
+    return 1;
+}
+
+static int mc_cfg_key_is(const js_val *o, long i, const char *z) {
+    long zn = (long)strlen(z);
+    return o->klens[i] == zn && memcmp(o->keys[i], z, (size_t)zn) == 0;
+}
+
+/* null -> absent (0); a string -> copied (0); anything else -> -1. */
+static int mc_cfg_string(const js_val *v, mc_ostr *dst) {
+    if (js_kind(v) == JS_NULL) { mc_ostr_clear(dst); return 0; }
+    if (js_kind(v) != JS_STR) return -1;
+    return mc_ostr_set(dst, js_str(v), js_str_len(v));
+}
+
+/* Rust `str::parse::<u16>` of the number's source text: digits only, at most 65535. */
+static int mc_cfg_u16(const js_val *v, int *has, int *dst) {
+    long len = 0, i, val = 0;
+    const char *t;
+    if (js_kind(v) == JS_NULL) { *has = 0; *dst = 0; return 0; }
+    if (js_kind(v) != JS_NUM) return -1;
+    t = js_num_text(v, &len);
+    if (!t || len == 0) return -1;
+    for (i = 0; i < len; i++) {
+        if (!mc_isdig(t[i])) return -1;
+        val = val * 10 + (t[i] - '0');
+        if (val > 65535) return -1;
+    }
+    *has = 1; *dst = (int)val;
+    return 0;
+}
+
+int mc_config_parse(const char *b, long n, mc_config *c) {
+    js_val *root;
+    long i;
+    int bad = 0;
+    mc_config_init(c);
+    if (n < 0 || n > MC_CFG_MAX_INPUT || (n > 0 && !b)) return -1;
+    if (tx_utf8_valid(b, n, 0) != 1) return -1;
+    root = js_parse_ex(b, n, JS_KEEPDUP | JS_NUMTEXT, MC_CFG_MAX_DEPTH + 1, MC_CFG_MAX_NODES, 0, 0);
+    if (!root) return -1;
+    if (js_kind(root) != JS_OBJ || !mc_cfg_shape_ok(root, 1)) { js_free(root); return -1; }
+    for (i = 0; i < js_len(root) && !bad; i++) {
+        const js_val *v = js_at(root, i);
+        if (mc_cfg_key_is(root, i, "font_size")) {
+            if (js_kind(v) == JS_NULL) c->has_font_size = 0;
+            else {
+                long len = 0;
+                const char *t = js_kind(v) == JS_NUM ? js_num_text(v, &len) : 0;
+                if (!t || !mc_parse_finite_decimal(t, len, &c->font_size)) bad = 1;
+                else c->has_font_size = 1;
+            }
+        } else if (mc_cfg_key_is(root, i, "cols")) bad = mc_cfg_u16(v, &c->has_cols, &c->cols) != 0;
+        else if (mc_cfg_key_is(root, i, "rows")) bad = mc_cfg_u16(v, &c->has_rows, &c->rows) != 0;
+        else if (mc_cfg_key_is(root, i, "theme")) bad = mc_cfg_string(v, &c->theme) != 0;
+        else if (mc_cfg_key_is(root, i, "language")) bad = mc_cfg_string(v, &c->language) != 0;
+        else if (mc_cfg_key_is(root, i, "notes")) bad = mc_cfg_string(v, &c->notes) != 0;
+        else if (mc_cfg_key_is(root, i, "term")) bad = mc_cfg_string(v, &c->term) != 0;
+        else if (mc_cfg_key_is(root, i, "backend")) bad = mc_cfg_string(v, &c->backend) != 0;
+        else if (mc_cfg_key_is(root, i, "browser.http_proxy")) bad = mc_cfg_string(v, &c->http_proxy) != 0;
+        else if (mc_cfg_key_is(root, i, "browser.https_proxy")) bad = mc_cfg_string(v, &c->https_proxy) != 0;
+        else if (mc_cfg_key_is(root, i, "browser.no_proxy")) bad = mc_cfg_string(v, &c->no_proxy) != 0;
+        else if (mc_cfg_key_is(root, i, "browser.proxy_options")) {
+            long j;
+            if (js_kind(v) == JS_NULL) continue;
+            if (js_kind(v) != JS_ARR || js_len(v) > MC_CFG_MAX_ARRAY_ITEMS) { bad = 1; break; }
+            for (j = 0; j < js_len(v) && !bad; j++) {
+                const js_val *s = js_at(v, j);
+                if (js_kind(s) != JS_STR || mc_config_add_option_raw(c, js_str(s), js_str_len(s))) bad = 1;
+            }
+        }
+    }
+    js_free(root);
+    if (bad) { mc_config_free(c); return -1; }
+    return 0;
+}
+
+/* ---- the product layer ---- */
+
+static int mc_cfg_term_ok(const mc_ostr *t) {
+    long i;
+    if (!t->p || t->n == 0 || t->n > 64) return 0;
+    for (i = 0; i < t->n; i++) {
+        char ch = t->p[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || mc_isdig(ch)
+              || ch == '.' || ch == '_' || ch == '+' || ch == '-')) return 0;
+    }
+    return 1;
+}
+
+static int mc_is_uspace(unsigned cp) {
+    return (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F
+        || cp == 0x205F || cp == 0x3000;
+}
+
+/* Rust normalize_proxy_option: trim (Unicode White_Space), then exactly http://HOST:PORT[/] with HOST
+   in [A-Za-z0-9.-]+ and PORT a decimal 1..65535; the result is "http://host:port" with the host
+   lower-cased and the port without leading zeros. 0 with OUT holding it, -1 when invalid. */
+int mc_proxy_normalize(const char *s, long n, mc_buf *out) {
+    long pos = 0, a = -1, z = 0, i, colon, hs, he;
+    unsigned cp;
+    long port = 0;
+    while (pos < n) {
+        long at = pos;
+        if (tx_utf8_next(s, n, &pos, &cp) != 1) return -1;
+        if (!mc_is_uspace(cp)) { if (a < 0) a = at; z = pos; }
+    }
+    if (a < 0) return -1;
+    s += a; n = z - a;
+    if (n > 2048 || n < 7 || memcmp(s, "http://", 7) != 0) return -1;
+    hs = 7; he = n;
+    if (he > hs && s[he - 1] == '/') he--;
+    for (colon = he - 1; colon >= hs && s[colon] != ':'; colon--) ;
+    if (colon < hs || colon == hs || colon + 1 == he) return -1;
+    for (i = hs; i < colon; i++) {
+        char ch = s[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || mc_isdig(ch) || ch == '.' || ch == '-')) return -1;
+    }
+    for (i = colon + 1; i < he; i++) {
+        if (!mc_isdig(s[i])) return -1;
+        port = port * 10 + (s[i] - '0');
+        if (port > 65535) return -1;
+    }
+    if (port == 0) return -1;
+    mc_buf_reset(out);
+    mc_buf_str(out, "http://");
+    for (i = hs; i < colon; i++) {
+        char ch = s[i];
+        mc_buf_ch(out, (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch);
+    }
+    mc_buf_fmt(out, ":%ld", port);
+    return out->oom ? -1 : 0;
+}
+
+/* Rust normalize_proxy_options: each saved option normalised; invalid ones and repeats dropped; first
+   order kept; at most 8. */
+static void mc_cfg_normalize_options(mc_config *c) {
+    mc_config tmp;
+    mc_buf nb = {0};
+    long i, j;
+    mc_config_init(&tmp);
+    for (i = 0; i < c->n_proxy_options && tmp.n_proxy_options < MC_CFG_MAX_PROXY_OPTIONS; i++) {
+        int dup = 0;
+        if (mc_proxy_normalize(c->proxy_options[i].p, c->proxy_options[i].n, &nb)) continue;
+        for (j = 0; j < tmp.n_proxy_options; j++)
+            if (tmp.proxy_options[j].n == nb.n && memcmp(tmp.proxy_options[j].p, nb.p, (size_t)nb.n) == 0) dup = 1;
+        if (!dup) mc_config_add_option_raw(&tmp, nb.p, nb.n);
+    }
+    mc_buf_free(&nb);
+    for (i = 0; i < c->n_proxy_options; i++) mc_ostr_clear(&c->proxy_options[i]);
+    free(c->proxy_options);
+    c->proxy_options = tmp.proxy_options;
+    c->n_proxy_options = tmp.n_proxy_options;
+}
+
+/* Rust config_from_bytes: never fails; a malformed document is all defaults. */
+void mc_config_from_bytes(const char *b, long n, mc_config *c) {
+    if (mc_config_parse(b, n, c)) { mc_config_init(c); return; }
+    if (!(mc_ostr_is(&c->theme, "neutral") || mc_ostr_is(&c->theme, "docs")
+          || mc_ostr_is(&c->theme, "paper") || mc_ostr_is(&c->theme, "dark"))) mc_ostr_clear(&c->theme);
+    if (!(mc_ostr_is(&c->language, "en") || mc_ostr_is(&c->language, "zh-hans")
+          || mc_ostr_is(&c->language, "zh-hant"))) mc_ostr_clear(&c->language);
+    if (!mc_cfg_term_ok(&c->term)) mc_ostr_clear(&c->term);
+    if (!(mc_ostr_is(&c->backend, "conpty") || mc_ostr_is(&c->backend, "rust-console")
+          || mc_ostr_is(&c->backend, "console-agent") || mc_ostr_is(&c->backend, "agent"))) mc_ostr_clear(&c->backend);
+    mc_cfg_normalize_options(c);
+}
+
+/* ---- the writer ---- */
+
+/* Rust json write_string: \" \\ \b \f \n \r \t, other controls \u00xx, everything else as is. */
+static void mc_cfg_jstr(mc_buf *b, const char *s, long n) {
+    static const char hx[] = "0123456789abcdef";
+    long i;
+    mc_buf_ch(b, '"');
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { mc_buf_ch(b, '\\'); mc_buf_ch(b, (char)c); }
+        else if (c == '\b') mc_buf_str(b, "\\b");
+        else if (c == '\f') mc_buf_str(b, "\\f");
+        else if (c == '\n') mc_buf_str(b, "\\n");
+        else if (c == '\r') mc_buf_str(b, "\\r");
+        else if (c == '\t') mc_buf_str(b, "\\t");
+        else if (c < 0x20) { mc_buf_str(b, "\\u00"); mc_buf_ch(b, hx[c >> 4]); mc_buf_ch(b, hx[c & 15]); }
+        else mc_buf_ch(b, (char)c);
+    }
+    mc_buf_ch(b, '"');
+}
+
+static void mc_cfg_key(mc_buf *b, int *first, const char *k) {
+    mc_buf_str(b, *first ? "{\n  " : ",\n  ");
+    *first = 0;
+    mc_cfg_jstr(b, k, (long)strlen(k));
+    mc_buf_str(b, ": ");
+}
+
+static void mc_cfg_put_str(mc_buf *b, int *first, const char *k, const mc_ostr *v) {
+    if (!v->p) return;
+    mc_cfg_key(b, first, k);
+    mc_cfg_jstr(b, v->p, v->n);
+}
+
+/* Rust to_vec_pretty(config_document(c)) into B (replacing its contents). 0, or -1 out of memory. */
+int mc_config_document(const mc_config *c, mc_buf *b) {
+    int first = 1;
+    long i;
+    mc_buf_reset(b);
+    if (c->has_font_size) { mc_cfg_key(b, &first, "font_size"); mc_fmt_f64(b, c->font_size); }
+    if (c->has_cols) { mc_cfg_key(b, &first, "cols"); mc_buf_fmt(b, "%d", c->cols); }
+    if (c->has_rows) { mc_cfg_key(b, &first, "rows"); mc_buf_fmt(b, "%d", c->rows); }
+    mc_cfg_put_str(b, &first, "theme", &c->theme);
+    mc_cfg_put_str(b, &first, "language", &c->language);
+    mc_cfg_put_str(b, &first, "notes", &c->notes);
+    mc_cfg_put_str(b, &first, "term", &c->term);
+    mc_cfg_put_str(b, &first, "backend", &c->backend);
+    mc_cfg_put_str(b, &first, "browser.http_proxy", &c->http_proxy);
+    mc_cfg_put_str(b, &first, "browser.https_proxy", &c->https_proxy);
+    mc_cfg_put_str(b, &first, "browser.no_proxy", &c->no_proxy);
+    if (c->n_proxy_options > 0) {
+        mc_cfg_key(b, &first, "browser.proxy_options");
+        mc_buf_ch(b, '[');
+        for (i = 0; i < c->n_proxy_options; i++) {
+            mc_buf_str(b, i ? ",\n    " : "\n    ");
+            mc_cfg_jstr(b, c->proxy_options[i].p, c->proxy_options[i].n);
+        }
+        mc_buf_str(b, "\n  ]");
+    }
+    mc_buf_str(b, first ? "{}" : "\n}");
+    return b->oom ? -1 : 0;
+}
+
+/* ---- the file ---- */
+
+/* Rust config_path: $MINICON_CONFIG_DIR/minicon.json when set and not empty, else
+   $HOME/.config/minicon.json (Linux and macOS). 0, or -1 when there is no HOME. Windows (the
+   known-folder path) arrives with M2. */
+int mc_config_path(mc_buf *out) {
+    const char *dir = sy_env_or("MINICON_CONFIG_DIR", "");
+    mc_buf_reset(out);
+    if (dir[0]) {
+        mc_buf_str(out, dir);
+    } else {
+        const char *home = sy_env_or("HOME", 0);
+        if (!home) return -1;
+        mc_buf_str(out, home);
+        if (out->n > 0 && out->p[out->n - 1] != '/') mc_buf_ch(out, '/');
+        mc_buf_str(out, ".config");
+    }
+    if (out->n > 0 && out->p[out->n - 1] != '/') mc_buf_ch(out, '/');
+    mc_buf_str(out, "minicon.json");
+    return out->oom ? -1 : 0;
+}
+
+/* Rust load_config: a missing, unreadable, oversized or malformed file is all defaults. */
+void mc_config_load(mc_config *c) {
+    mc_buf path = {0};
+    unsigned char *data = 0;
+    int64_t n = 0;
+    mc_config_init(c);
+    if (mc_config_path(&path) == 0 && sy_read_file(path.p, &data, &n, MC_CFG_MAX_INPUT) == 0) {
+        mc_config_from_bytes((const char *)data, (long)n, c);
+        mm_free(data);
+    }
+    mc_buf_free(&path);
+}
+
+/* Rust write_config_to: make the parent directory, then replace PATH atomically (a sibling
+   temporary renamed over it), so a failure leaves the previous file as it was. 0 or -errno. */
+int mc_config_write_to(const char *path, const mc_config *c) {
+    mc_buf doc = {0};
+    long slash = -1, i, n = (long)strlen(path);
+    int rc;
+    for (i = 0; i < n; i++) if (path[i] == '/') slash = i;
+    if (slash > 0) {
+        char *parent = (char *)malloc((size_t)slash + 1);
+        if (!parent) return -ENOMEM;
+        memcpy(parent, path, (size_t)slash);
+        parent[slash] = 0;
+        rc = sy_mkdir_all(parent, 0777);
+        free(parent);
+        if (rc) return rc;
+    }
+    if (mc_config_document(c, &doc)) { mc_buf_free(&doc); return -ENOMEM; }
+    rc = sy_write_atomic(path, doc.p, doc.n, 0666);
+    mc_buf_free(&doc);
+    return rc;
+}

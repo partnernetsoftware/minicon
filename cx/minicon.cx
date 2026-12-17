@@ -6,6 +6,7 @@
 #pragma cx use sys.env
 #pragma cx use mc.host
 #pragma cx use mc.client
+#pragma cx use mc.config
 
 #define MC_VERSION "0.0.1-cx.m1"
 
@@ -67,7 +68,8 @@ int main(int argc, char **argv) {
     static char *shell_argv[2];
     const char *control = 0, *cwd = 0, *snapshot = 0;
     char **prog = 0;
-    int i, rows = 24, cols = 80;
+    int i, rows = 0, cols = 0;
+    mc_config cfg;
     if (argc > 1 && (!strcmp(argv[1], "cli") || !strcmp(argv[1], "mux")))
         return mc_client_run(argv[1], argc - 2, argv + 2);
     for (i = 1; i < argc; i++) {
@@ -97,6 +99,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: unknown argument '%s'\n\n%s", a, mc_usage);
         return 2;
     }
+    /* minicon.json (plan T1.6): CLI flags override the file, the file overrides 80x24; a size is at
+       least 2 (Rust apply_startup_size). TERM is the validated override or xterm-256color and
+       COLORTERM truecolor, set for every child whatever the parent had (Rust spawn). */
+    mc_config_load(&cfg);
+    if (!cols) cols = cfg.has_cols ? cfg.cols : 80;
+    if (!rows) rows = cfg.has_rows ? cfg.rows : 24;
+    if (cols < 2) cols = 2;
+    if (rows < 2) rows = 2;
+    sy_setenv("TERM", cfg.term.p ? cfg.term.p : "xterm-256color", 1);
+    sy_setenv("COLORTERM", "truecolor", 1);
+    mc_config_free(&cfg);
     shell_argv[0] = (char *)sy_env_or("SHELL", "/bin/sh");
     if (!shell_argv[0][0]) shell_argv[0] = "/bin/sh";
     shell_argv[1] = 0;

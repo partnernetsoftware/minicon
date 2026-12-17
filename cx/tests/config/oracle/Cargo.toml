@@ -1,0 +1,11 @@
+# Rust 0.2.26 config oracle for cx/tests/config/rust-oracle.tsv (column 1 hex input -> columns 2-3).
+# Run from the repository root: cargo run --release --manifest-path cx/tests/config/oracle/Cargo.toml --target-dir /tmp/cfgoracle-target < inputs.hex
+[package]
+name = "cfgoracle"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+minicon-core = { path = "../../../../crates/minicon-core", default-features = false, features = ["json"] }
+
+# Standalone: not a member of the repository workspace.
+[workspace]

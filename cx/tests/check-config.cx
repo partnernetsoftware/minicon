@@ -1,0 +1,531 @@
+/* cx/tests/check-config.cx: the Rust 0.2.26 preference-file tests, 1:1, plus a differential run
+ * against the Rust codec.
+ *   Ported: minicon-core json.rs (config parser, decimal reader/writer, depth budget),
+ *   src/main.rs (term/backend validation, saved-choice round trip, hand-edited keys survive,
+ *   unknown ids, omitted keys, failed write leaves the old file), src/web_preferences.rs
+ *   (proxy candidates).
+ *   Differential: cx/tests/config/rust-oracle.tsv holds 1547 inputs with what Rust's
+ *   config_from_bytes + config_document + to_vec_pretty wrote for each (oracle/ is that program);
+ *   every one must come out byte for byte the same here.
+ *   Rows in cx/tests/config/known-gaps.tsv are open cx gaps: KNOWN while they differ, FIXED (fails) once
+ *   they match.
+ * Run from the repository root: cx.com cx/tests/check-config.cx [-- ORACLE.tsv [KNOWN.tsv]]
+ *   -> "CHECK_CONFIG pass=26 total=26 oracle=1544/1547 known=3", exit 0. */
+#pragma cx use mc.config
+#pragma cx use mc.buf
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+
+static int ck_fail, ck_cases, ck_case_ok;
+static void ck_expect(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); ck_case_ok = 0; }
+}
+static void ck_begin(void) { ck_case_ok = 1; ck_cases++; }
+static void ck_end(void) { if (!ck_case_ok) ck_fail++; }
+
+static int ck_parse(const char *z, mc_config *c) { return mc_config_parse(z, (long)strlen(z), c); }
+static int ck_rejects(const char *z) {
+    mc_config c;
+    int r = ck_parse(z, &c);
+    mc_config_free(&c);
+    return r != 0;
+}
+static int ck_is(const mc_ostr *s, const char *z) {
+    return z ? (s->p && s->n == (long)strlen(z) && memcmp(s->p, z, (size_t)s->n) == 0) : s->p == 0;
+}
+static void ck_from(const char *z, mc_config *c) { mc_config_from_bytes(z, (long)strlen(z), c); }
+
+/* config_from_bytes(z).term / .backend */
+static int ck_term(const char *z, const char *want) {
+    mc_config c; int ok;
+    ck_from(z, &c); ok = ck_is(&c.term, want); mc_config_free(&c);
+    return ok;
+}
+static int ck_backend(const char *z, const char *want) {
+    mc_config c; int ok;
+    ck_from(z, &c); ok = ck_is(&c.backend, want); mc_config_free(&c);
+    return ok;
+}
+
+/* Write C as a document and read it back through config_from_bytes. */
+static void ck_reread(const mc_config *c, mc_config *out) {
+    mc_buf b = {0};
+    mc_config_document(c, &b);
+    mc_config_from_bytes(b.p, b.n, out);
+    mc_buf_free(&b);
+}
+
+static int ck_norm(const char *in, const char *want) {
+    mc_buf b = {0};
+    int r = mc_proxy_normalize(in, (long)strlen(in), &b), ok;
+    ok = want ? (r == 0 && strcmp(b.p, want) == 0) : r != 0;
+    mc_buf_free(&b);
+    return ok;
+}
+
+/* add_proxy_option: Rust's Duplicate / Full / Invalid outcomes over an already-normalised list. */
+enum { CK_OK, CK_INVALID, CK_DUP, CK_FULL };
+static int ck_add(mc_config *c, const char *in) {
+    mc_buf b = {0};
+    long j;
+    int r = CK_OK;
+    if (mc_proxy_normalize(in, (long)strlen(in), &b)) r = CK_INVALID;
+    for (j = 0; r == CK_OK && j < c->n_proxy_options; j++)
+        if (c->proxy_options[j].n == b.n && memcmp(c->proxy_options[j].p, b.p, (size_t)b.n) == 0) r = CK_DUP;
+    if (r == CK_OK && c->n_proxy_options >= MC_CFG_MAX_PROXY_OPTIONS) r = CK_FULL;
+    if (r == CK_OK) mc_config_add_option_raw(c, b.p, b.n);
+    mc_buf_free(&b);
+    return r;
+}
+
+/* {"browser.proxy_options":["candidate", ... COUNT times]} */
+static char *ck_candidates(long count) {
+    mc_buf b = {0};
+    long i;
+    mc_buf_str(&b, "{\"browser.proxy_options\":[");
+    for (i = 0; i < count; i++) mc_buf_str(&b, i ? ",\"candidate\"" : "\"candidate\"");
+    mc_buf_str(&b, "]}");
+    return b.p;
+}
+
+static int ck_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+static long ck_unhex(const char *s, long n, char *out) {
+    long i;
+    for (i = 0; i + 1 < n; i += 2) out[i / 2] = (char)(ck_hexval(s[i]) * 16 + ck_hexval(s[i + 1]));
+    return n / 2;
+}
+
+/* Every row "input-hex TAB K|E TAB document-hex": the document must match byte for byte, and E rows
+   (Rust parse_config refused) must be refused by mc_config_parse too. */
+/* Row numbers listed in KNOWN (first column of cx/tests/config/known-gaps.tsv; '#' lines are notes):
+   a mismatch there is reported KNOWN, and a match is FIXED, which fails so the list gets updated. */
+static long ck_known[64];
+static int ck_nknown;
+static void ck_load_known(const char *path) {
+    unsigned char *data = 0;
+    int64_t n = 0;
+    long i = 0;
+    if (sy_read_file(path, &data, &n, 1 << 20)) return;
+    while (i < (long)n) {
+        long v = 0; int dig = 0;
+        if (data[i] != '#') while (i < (long)n && data[i] >= '0' && data[i] <= '9') { v = v * 10 + (data[i++] - '0'); dig = 1; }
+        if (dig && ck_nknown < 64) ck_known[ck_nknown++] = v;
+        while (i < (long)n && data[i] != '\n') i++;
+        i++;
+    }
+    mm_free(data);
+}
+static int ck_is_known(long row) {
+    int k;
+    for (k = 0; k < ck_nknown; k++) if (ck_known[k] == row) return 1;
+    return 0;
+}
+
+static int ck_oracle(const char *path, long *rows, long *known) {
+    unsigned char *data = 0;
+    int64_t n = 0;
+    long at = 0, bad = 0;
+    int rc = sy_read_file(path, &data, &n, 64L * 1024 * 1024);
+    *rows = 0; *known = 0;
+    if (rc) { printf("FAIL oracle: cannot read %s (%d)\n", path, rc); return -1; }
+    while (at < (long)n) {
+        const char *line = (const char *)data + at, *t1, *t2;
+        long len = 0, inl, outl;
+        char *in, *want;
+        mc_config c, raw;
+        mc_buf got = {0};
+        int refused;
+        while (at + len < (long)n && line[len] != '\n') len++;
+        at += len + 1;
+        if (len == 0) continue;
+        t1 = memchr(line, '\t', (size_t)len);
+        t2 = t1 ? memchr(t1 + 1, '\t', (size_t)(len - (t1 + 1 - line))) : 0;
+        if (!t1 || !t2) { printf("FAIL oracle row %ld: malformed\n", *rows + 1); bad++; continue; }
+        (*rows)++;
+        in = (char *)malloc((size_t)(t1 - line) / 2 + 1);
+        want = (char *)malloc((size_t)(line + len - t2 - 1) / 2 + 1);
+        inl = ck_unhex(line, t1 - line, in);
+        outl = ck_unhex(t2 + 1, line + len - t2 - 1, want);
+        refused = mc_config_parse(in, inl, &raw) != 0;
+        mc_config_free(&raw);
+        mc_config_from_bytes(in, inl, &c);
+        mc_config_document(&c, &got);
+        {
+            int same = refused == (t1[1] == 'E') && got.n == outl && memcmp(got.p, want, (size_t)outl) == 0;
+            if (ck_is_known(*rows)) {
+                if (same) { bad++; printf("FIXED oracle row %ld: drop it from known-gaps.tsv\n", *rows); }
+                else { (*known)++; printf("KNOWN oracle row %ld: rust %.*s / cx %s\n", *rows, (int)outl, want, got.p); }
+            } else if (!same) {
+                bad++;
+                if (bad <= 10) printf("FAIL oracle row %ld: rust=%c cx=%c\n  input %.*s\n  want %.*s\n  got  %s\n", *rows, t1[1],
+                                      refused ? 'E' : 'K', (int)(inl < 200 ? inl : 200), in, (int)outl, want, got.p);
+            }
+        }
+        mc_buf_free(&got);
+        mc_config_free(&c);
+        free(in); free(want);
+    }
+    mm_free(data);
+    return (int)bad;
+}
+
+int main(int argc, char **argv) {
+    mc_config c, r;
+    mc_buf b = {0};
+    double d;
+    long i;
+
+    /* json.rs config_parser_extracts_known_fields_and_skips_unknown_values */
+    ck_begin();
+    ck_expect(ck_parse("{\"font\\u005fsize\":11.25,\"cols\":132,\"rows\":null,\"theme\":\"paper\",\"language\":\"zh-hant\","
+                       "\"future\":{\"items\":[true,\"\xe4\xb8\xad\xe6\x96\x87\",{\"x\":1}]}}", &c) == 0, "parse config");
+    ck_expect(c.has_font_size && c.font_size == 11.25, "font_size 11.25");
+    ck_expect(c.has_cols && c.cols == 132, "cols 132");
+    ck_expect(!c.has_rows, "rows null");
+    ck_expect(ck_is(&c.theme, "paper") && ck_is(&c.language, "zh-hant"), "theme/language");
+    mc_config_free(&c);
+    ck_end();
+
+    /* json.rs config_parser_extracts_the_term_override_as_written */
+    ck_begin();
+    ck_expect(ck_parse("{\"term\":\"xterm\"}", &c) == 0 && ck_is(&c.term, "xterm"), "term xterm");
+    mc_config_free(&c);
+    ck_expect(ck_parse("{\"term\":null}", &c) == 0 && ck_is(&c.term, 0), "term null clears");
+    mc_config_free(&c);
+    ck_end();
+
+    /* json.rs config_parser_keeps_the_browser_proxy_hook */
+    ck_begin();
+    ck_expect(ck_parse("{\"browser.http_proxy\":\"http://proxy:8080\",\"browser.https_proxy\":null,\"browser.no_proxy\":\"localhost\"}", &c) == 0,
+              "parse proxy hook");
+    ck_expect(ck_is(&c.http_proxy, "http://proxy:8080") && ck_is(&c.https_proxy, 0) && ck_is(&c.no_proxy, "localhost"), "proxy hook values");
+    mc_config_free(&c);
+    ck_end();
+
+    /* json.rs proxy_candidate_string_arrays_round_trip_with_escapes_and_null_defaults */
+    ck_begin();
+    mc_config_init(&c);
+    mc_config_add_option_raw(&c, "http://localhost:8890", 21);
+    mc_config_add_option_raw(&c, "quoted\"\\\n\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x98\x80", 19);
+    mc_config_document(&c, &b);
+    ck_expect(mc_config_parse(b.p, b.n, &r) == 0 && r.n_proxy_options == 2 && ck_is(&r.proxy_options[0], "http://localhost:8890")
+              && ck_is(&r.proxy_options[1], "quoted\"\\\n\xe4\xb8\xad\xe6\x96\x87\xf0\x9f\x98\x80"), "escapes round trip");
+    mc_config_free(&r); mc_config_free(&c);
+    ck_expect(ck_parse("{\"browser.proxy\\u005foptions\":[\"http:\\/\\/localhost:8890\"]}", &c) == 0 && c.n_proxy_options == 1
+              && ck_is(&c.proxy_options[0], "http://localhost:8890"), "escaped key and slash");
+    mc_config_free(&c);
+    {
+        const char *empty[] = { "{}", "{\"browser.proxy_options\":null}", "{\"browser.proxy_options\":[]}" };
+        for (i = 0; i < 3; i++) {
+            ck_expect(ck_parse(empty[i], &c) == 0 && c.n_proxy_options == 0, empty[i]);
+            mc_config_free(&c);
+        }
+    }
+    ck_end();
+
+    /* json.rs proxy_candidate_arrays_reject_wrong_shapes_and_bound_their_item_count */
+    ck_begin();
+    {
+        const char *bad[] = { "{\"browser.proxy_options\":\"http://localhost:8890\"}", "{\"browser.proxy_options\":{}}",
+                              "{\"browser.proxy_options\":true}", "{\"browser.proxy_options\":[null]}",
+                              "{\"browser.proxy_options\":[\"valid\",12]}", "{\"browser.proxy_options\":[[]]}",
+                              "{\"browser.proxy_options\":[{}]}" };
+        char *z;
+        for (i = 0; i < 7; i++) ck_expect(ck_rejects(bad[i]), bad[i]);
+        z = ck_candidates(MC_CFG_MAX_ARRAY_ITEMS);
+        ck_expect(ck_parse(z, &c) == 0 && c.n_proxy_options == MC_CFG_MAX_ARRAY_ITEMS, "256 candidates accepted");
+        mc_config_free(&c); free(z);
+        z = ck_candidates(MC_CFG_MAX_ARRAY_ITEMS + 1);
+        ck_expect(ck_rejects(z), "257 candidates refused");
+        free(z);
+    }
+    ck_end();
+
+    /* json.rs config_parser_extracts_the_backend_preference_as_written */
+    ck_begin();
+    ck_expect(ck_parse("{\"backend\":\"rust-console\"}", &c) == 0 && ck_is(&c.backend, "rust-console"), "backend as written");
+    mc_config_free(&c);
+    ck_expect(ck_parse("{\"backend\":null}", &c) == 0 && ck_is(&c.backend, 0), "backend null clears");
+    mc_config_free(&c);
+    ck_end();
+
+    /* json.rs an_unknown_theme_id_parses_because_the_codec_does_not_own_the_vocabulary */
+    ck_begin();
+    ck_expect(ck_parse("{\"theme\":\"chartreuse\"}", &c) == 0 && ck_is(&c.theme, "chartreuse"), "a string is a string");
+    mc_config_free(&c);
+    ck_end();
+
+    /* json.rs a_preference_of_the_wrong_type_is_reported */
+    ck_begin();
+    ck_expect(ck_rejects("{\"theme\":3}") && ck_rejects("{\"theme\":true}") && ck_rejects("{\"language\":[\"en\"]}")
+              && ck_rejects("{\"language\":{}}"), "wrong types refused");
+    ck_end();
+
+    /* json.rs a_null_preference_reads_as_absent_and_the_rest_of_the_file_survives */
+    ck_begin();
+    ck_expect(ck_parse("{\"theme\":null,\"font_size\":18}", &c) == 0 && ck_is(&c.theme, 0) && c.has_font_size && c.font_size == 18.0,
+              "null theme, font_size 18");
+    mc_config_free(&c);
+    ck_end();
+
+    /* json.rs the_decimal_writer_emits_what_the_reader_accepts */
+    ck_begin();
+    {
+        static const double vals[] = { 8.0, 11.25, 15.0, 18.5, 36.0, 0.1, 33.333 };
+        for (i = 0; i < 7; i++) {
+            double v = vals[i], tol = (v < 0 ? -v : v) > 1.0 ? (v < 0 ? -v : v) * 1e-12 : 1e-12;
+            mc_config_init(&c);
+            c.has_font_size = 1; c.font_size = v;
+            mc_config_document(&c, &b);
+            ck_expect(mc_config_parse(b.p, b.n, &r) == 0 && r.has_font_size && r.font_size - v <= tol && v - r.font_size <= tol, b.p);
+            mc_config_free(&r); mc_config_free(&c);
+        }
+    }
+    ck_end();
+
+    /* json.rs config_parser_rejects_ambiguous_malformed_or_wrong_typed_inputs */
+    ck_begin();
+    {
+        const char *bad[] = { "{\"a\":1,\"a\":2}", "{\"outer\":{\"a\":1,\"\\u0061\":2}}", "{\"font_size\":\"11\"}", "{\"cols\":1.5}",
+                              "{\"rows\":65536}", "{\"x\":\"\\uD800\"}", "{\"x\":01}", "{\"x\":1.}", "{} trailing", "true" };
+        for (i = 0; i < 10; i++) ck_expect(ck_rejects(bad[i]), bad[i]);
+    }
+    ck_end();
+
+    /* json.rs finite_decimal_parser_covers_cli_and_json_number_forms */
+    ck_begin();
+    {
+        static const char *raw[] = { "11", "11.25", "1.125e1", "-12.5E-2", "0.0000000000000000000012" };
+        static const double want[] = { 11.0, 11.25, 11.25, -0.125, 1.2e-21 };
+        static const char *no[] = { "", "-", "+1", "1.", "1e", "NaN", "inf", "1e999" };
+        for (i = 0; i < 5; i++) {
+            double w = want[i], tol = ((w < 0 ? -w : w) > 1.0 ? (w < 0 ? -w : w) : 1.0) * 1e-14;
+            ck_expect(mc_parse_finite_decimal(raw[i], (long)strlen(raw[i]), &d) && d - w <= tol && w - d <= tol, raw[i]);
+        }
+        for (i = 0; i < 8; i++) ck_expect(!mc_parse_finite_decimal(no[i], (long)strlen(no[i]), &d), no[i]);
+    }
+    ck_end();
+
+    /* json.rs depth_budget_stops_adversarial_nesting: MAX_DEPTH + 2 arrays around a 0 */
+    ck_begin();
+    mc_buf_reset(&b);
+    for (i = 0; i < MC_CFG_MAX_DEPTH + 2; i++) mc_buf_ch(&b, '[');
+    mc_buf_ch(&b, '0');
+    for (i = 0; i < MC_CFG_MAX_DEPTH + 2; i++) mc_buf_ch(&b, ']');
+    ck_expect(mc_config_parse(b.p, b.n, &c) != 0, "deep nesting refused");
+    mc_config_free(&c);
+    ck_end();
+
+    /* main.rs term_override_is_validated_and_round_trips_the_config_document */
+    ck_begin();
+    ck_from("{\"term\":\"xterm-direct\"}", &c);
+    ck_expect(ck_is(&c.term, "xterm-direct"), "term loaded");
+    ck_reread(&c, &r);
+    ck_expect(ck_is(&r.term, "xterm-direct"), "term round trip");
+    mc_config_free(&c); mc_config_free(&r);
+    ck_expect(ck_term("{\"term\":\"\"}", 0) && ck_term("{\"term\":\"xterm 256color\"}", 0) && ck_term("{\"term\":\"xterm/256\"}", 0)
+              && ck_term("{\"term\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}", 0), "bad terms absent");
+    ck_end();
+
+    /* main.rs backend_preference_is_validated_and_round_trips_the_config_document */
+    ck_begin();
+    ck_from("{\"backend\":\"rust-console\"}", &c);
+    ck_expect(ck_is(&c.backend, "rust-console"), "backend loaded");
+    ck_reread(&c, &r);
+    ck_expect(ck_is(&r.backend, "rust-console"), "backend round trip");
+    mc_config_free(&c); mc_config_free(&r);
+    ck_expect(ck_backend("{\"backend\":\"\"}", 0) && ck_backend("{\"backend\":\"conhost\"}", 0)
+              && ck_backend("{\"backend\":\"RUST-CONSOLE\"}", 0), "bad backends absent");
+    ck_expect(ck_backend("{\"backend\":\"conpty\"}", "conpty") && ck_backend("{\"backend\":\"agent\"}", "agent"), "conpty, agent");
+    ck_end();
+
+    /* main.rs a_saved_choice_is_read_back_by_id_with_the_other_keys_intact, and
+       a_hand_edited_key_survives_a_preference_change, and
+       a_write_that_cannot_be_published_leaves_the_previous_file_alone: through real files. */
+    {
+        char dir[512], path[600], blocker[600], bad[700];
+        unsigned char *data = 0;
+        int64_t n = 0;
+        snprintf(dir, sizeof dir, "%s/mc-config-check-%d", sy_env_or("TMPDIR", "/tmp"), (int)sy_pid());
+        snprintf(path, sizeof path, "%s/sub/minicon.json", dir);
+
+        ck_begin();
+        mc_config_init(&c);
+        c.has_font_size = 1; c.font_size = 18.5; c.has_cols = 1; c.cols = 120; c.has_rows = 1; c.rows = 40;
+        mc_config_add_option_raw(&c, "http://localhost:8890", 21);
+        mc_ostr_set(&c.theme, "dark", 4); mc_ostr_set(&c.language, "zh-hant", 7); mc_ostr_set(&c.notes, "scratch\npad", 11);
+        mc_ostr_set(&c.term, "xterm-direct", 12); mc_ostr_set(&c.backend, "rust-console", 12);
+        ck_expect(mc_config_write_to(path, &c) == 0, "the preference is published (parent made)");
+        ck_expect(sy_read_file(path, &data, &n, MC_CFG_MAX_INPUT) == 0, "the file exists");
+        mc_config_from_bytes((const char *)data, (long)n, &r);
+        ck_expect(r.has_font_size && r.font_size == 18.5 && r.has_cols && r.cols == 120 && r.has_rows && r.rows == 40, "geometry back");
+        ck_expect(ck_is(&r.theme, "dark") && ck_is(&r.language, "zh-hant") && ck_is(&r.notes, "scratch\npad")
+                  && ck_is(&r.term, "xterm-direct") && ck_is(&r.backend, "rust-console"), "ids back");
+        {
+            static const char want[] = "{\n  \"font_size\": 18.5,\n  \"cols\": 120,\n  \"rows\": 40,\n  \"theme\": \"dark\",\n"
+                "  \"language\": \"zh-hant\",\n  \"notes\": \"scratch\\npad\",\n  \"term\": \"xterm-direct\",\n"
+                "  \"backend\": \"rust-console\",\n  \"browser.proxy_options\": [\n    \"http://localhost:8890\"\n  ]\n}";
+            ck_expect(n == (int64_t)strlen(want) && memcmp(data, want, (size_t)n) == 0, "document bytes");
+        }
+        mm_free(data); data = 0;
+        mc_config_free(&c); mc_config_free(&r);
+        ck_end();
+
+        ck_begin();
+        ck_expect(sy_write_atomic(path, "{\"font_size\":20,\"cols\":132,\"rows\":50}", 37, 0644) == 0, "seed the file");
+        mc_config_load(&c);  /* MINICON_CONFIG_DIR is not this dir: load through the explicit path below */
+        mc_config_free(&c);
+        sy_read_file(path, &data, &n, MC_CFG_MAX_INPUT);
+        mc_config_from_bytes((const char *)data, (long)n, &c);
+        mm_free(data); data = 0;
+        ck_expect(c.has_cols && c.cols == 132, "the hand edited geometry loaded");
+        mc_ostr_set(&c.theme, "docs", 4);
+        ck_expect(mc_config_write_to(path, &c) == 0, "rewrite");
+        mc_config_free(&c);
+        sy_read_file(path, &data, &n, MC_CFG_MAX_INPUT);
+        mc_config_from_bytes((const char *)data, (long)n, &c);
+        mm_free(data); data = 0;
+        ck_expect(ck_is(&c.theme, "docs") && c.has_font_size && c.font_size == 20.0 && c.has_cols && c.cols == 132
+                  && c.has_rows && c.rows == 50, "font_size and geometry were not dropped");
+        mc_config_free(&c);
+        ck_end();
+
+        ck_begin();
+        snprintf(blocker, sizeof blocker, "%s/not-a-directory", dir);
+        snprintf(bad, sizeof bad, "%s/minicon.json", blocker);
+        sy_write_atomic(blocker, "occupied", 8, 0644);
+        mc_config_init(&c);
+        mc_ostr_set(&c.theme, "dark", 4);
+        ck_expect(mc_config_write_to(bad, &c) != 0, "the write reports its failure");
+        ck_expect(sy_read_file(blocker, &data, &n, 64) == 0 && n == 8 && memcmp(data, "occupied", 8) == 0, "blocker untouched");
+        mm_free(data); data = 0;
+        mc_config_free(&c);
+        ck_end();
+
+        /* config_path: MINICON_CONFIG_DIR wins, else HOME/.config. */
+        ck_begin();
+        sy_setenv("MINICON_CONFIG_DIR", dir, 1);
+        mc_config_path(&b);
+        snprintf(bad, sizeof bad, "%s/minicon.json", dir);
+        ck_expect(strcmp(b.p, bad) == 0, "MINICON_CONFIG_DIR path");
+        sy_write_atomic(bad, "{\"cols\":77}", 11, 0644);
+        mc_config_load(&c);
+        ck_expect(c.has_cols && c.cols == 77, "load reads the configured directory");
+        mc_config_free(&c);
+        sy_setenv("MINICON_CONFIG_DIR", "", 1);
+        sy_setenv("HOME", "/h", 1);
+        mc_config_path(&b);
+        ck_expect(strcmp(b.p, "/h/.config/minicon.json") == 0, "HOME path");
+        ck_end();
+        sy_remove_all(dir);
+    }
+
+    /* main.rs an_unknown_id_falls_back_to_the_default_and_a_malformed_file_to_all_defaults */
+    ck_begin();
+    ck_from("{\"theme\":\"chartreuse\",\"language\":\"fr\",\"font_size\":18}", &c);
+    ck_expect(ck_is(&c.theme, 0) && ck_is(&c.language, 0) && c.has_font_size && c.font_size == 18.0, "unknown ids absent, rest kept");
+    mc_config_free(&c);
+    ck_from("{\"theme\":3,\"font_size\":18}", &c);
+    ck_expect(!c.has_font_size && ck_is(&c.theme, 0), "malformed is all defaults");
+    mc_config_free(&c);
+    ck_end();
+
+    /* main.rs the_written_document_omits_keys_that_were_never_set */
+    ck_begin();
+    mc_config_init(&c);
+    mc_ostr_set(&c.theme, "docs", 4);
+    mc_config_document(&c, &b);
+    ck_expect(strcmp(b.p, "{\n  \"theme\": \"docs\"\n}") == 0, "only theme");
+    mc_config_free(&c);
+    mc_config_document(&c, &b);
+    ck_expect(strcmp(b.p, "{}") == 0, "nothing set is {}");
+    ck_end();
+
+    /* web_preferences.rs candidates_use_the_shared_endpoint_validation_and_canonical_form */
+    ck_begin();
+    ck_expect(ck_norm("  http://LOCALHOST:08890/  ", "http://localhost:8890"), "canonical form");
+    {
+        const char *bad[] = { "", "  ", "https://localhost:8890", "http://localhost:0", "http://user@localhost:8890", "http://localhost:8890/path" };
+        for (i = 0; i < 6; i++) ck_expect(ck_norm(bad[i], 0), bad[i]);
+    }
+    ck_end();
+
+    /* web_preferences.rs adding_rejects_duplicates_and_full_lists_without_mutating_them */
+    ck_begin();
+    mc_config_init(&c);
+    mc_config_add_option_raw(&c, "http://localhost:8890", 21);
+    ck_expect(ck_add(&c, "http://LOCALHOST:08890/") == CK_DUP, "duplicate");
+    ck_expect(ck_add(&c, "") == CK_INVALID && c.n_proxy_options == 1, "invalid");
+    for (i = 8891; i < 8898; i++) {
+        char p[40];
+        snprintf(p, sizeof p, "http://localhost:%ld", i);
+        ck_expect(ck_add(&c, p) == CK_OK, p);
+    }
+    ck_expect(ck_add(&c, "http://localhost:8898") == CK_FULL && c.n_proxy_options == MC_CFG_MAX_PROXY_OPTIONS, "full");
+    mc_config_free(&c);
+    ck_end();
+
+    /* web_preferences.rs loading_filters_invalid_duplicates_and_excess_preserving_first_order */
+    ck_begin();
+    mc_buf_reset(&b);
+    mc_buf_str(&b, "{\"browser.proxy_options\":[\"invalid\",\"\",\"http://LOCALHOST:08890/\",\"http://localhost:8890\"");
+    for (i = 8891; i < 8905; i++) mc_buf_fmt(&b, ",\"http://localhost:%ld\"", i);
+    mc_buf_str(&b, "]}");
+    mc_config_from_bytes(b.p, b.n, &c);
+    ck_expect(c.n_proxy_options == 8, "eight kept");
+    for (i = 0; i < c.n_proxy_options; i++) {
+        char p[40];
+        snprintf(p, sizeof p, "http://localhost:%ld", 8890 + i);
+        ck_expect(ck_is(&c.proxy_options[i], p), p);
+    }
+    mc_config_free(&c);
+    ck_from("{\"browser.proxy_options\":[\"bad\"]}", &c);
+    ck_expect(c.n_proxy_options == 0, "bad only is empty");
+    mc_config_free(&c);
+    ck_end();
+
+    /* Limits the oracle file leaves out for size: 65536 values pass, 65537 do not; a 1 MiB string
+       passes, one byte more does not. (Rust MAX_NODES / MAX_STRING_BYTES.) */
+    ck_begin();
+    {
+        long k;
+        for (k = 65534; k <= 65535; k++) {
+            mc_buf_reset(&b);
+            mc_buf_str(&b, "{\"a\":[");   /* root + array = 2 values, then k zeros */
+            for (i = 0; i < k; i++) mc_buf_str(&b, i ? ",0" : "0");
+            mc_buf_str(&b, "]}");
+            ck_expect((mc_config_parse(b.p, b.n, &c) == 0) == (k + 2 <= MC_CFG_MAX_NODES), k == 65534 ? "65536 values" : "65537 values");
+            mc_config_free(&c);
+        }
+        for (k = MC_CFG_MAX_STRING; k <= MC_CFG_MAX_STRING + 1; k++) {
+            mc_buf_reset(&b);
+            mc_buf_str(&b, "{\"notes\":\"");
+            for (i = 0; i < k; i++) mc_buf_ch(&b, 'n');
+            mc_buf_str(&b, "\"}");
+            ck_expect((mc_config_parse(b.p, b.n, &c) == 0) == (k <= MC_CFG_MAX_STRING), k == MC_CFG_MAX_STRING ? "1 MiB string" : "1 MiB + 1");
+            mc_config_free(&c);
+        }
+    }
+    ck_end();
+
+    mc_buf_free(&b);
+    {
+        const char *op = argc > 1 ? argv[1] : "cx/tests/config/rust-oracle.tsv";
+        long rows = 0, known = 0;
+        int bad;
+        ck_load_known(argc > 2 ? argv[2] : "cx/tests/config/known-gaps.tsv");
+        bad = ck_oracle(op, &rows, &known);
+        if (bad != 0) ck_fail++;
+        ck_cases++;
+        printf("CHECK_CONFIG pass=%d total=%d oracle=%ld/%ld known=%ld\n", ck_cases - ck_fail, ck_cases,
+               bad < 0 ? 0 : rows - bad - known, rows, known);
+    }
+    return ck_fail ? 1 : 0;
+}
