@@ -33,6 +33,7 @@ typedef struct {
     int cur_style;              /* DECSCUSR style last painted */
     int painted_view, painted_sel[4];
     int margin;                 /* the strip below the last row was repainted (presenter blits it) */
+    int blink_off;              /* a blinking cursor is in its hidden half */
 } mc_paint;
 
 static const uint32_t mc_paint_std_ansi[16] = {
@@ -246,8 +247,9 @@ int mc_paint_screen(mc_paint *p, vt_screen *s) {
     vt_screen_cursor(s, &cr, &cc, &vis);
     if (cc >= p->cols) cc = p->cols - 1;
     style = vt_screen_mode(s, VT_MODE_CURSOR_STYLE);
-    /* Rust cursor_visible: no cursor while scrolled back. Blink is not animated (always on). */
-    show = vis && !p->view && cr >= 0 && cr < p->rows;
+    /* Rust cursor_visible: no cursor while scrolled back, nor in the hidden half of a blink
+       (DECSCUSR odd styles blink). */
+    show = vis && !p->view && !((style & 1) && p->blink_off) && cr >= 0 && cr < p->rows;
     moved = show != p->cur_shown || cr != p->cur_row || cc != p->cur_col || style != p->cur_style;
     /* Scrolling or a new selection repaints everything (one frame per gesture step). */
     if (p->view != p->painted_view || p->sel_r0 != p->painted_sel[0] || p->sel_c0 != p->painted_sel[1] ||

@@ -31,6 +31,7 @@ typedef struct {
     int shown;                 /* @ID shown in the frame, 0 none */
     int win_w, win_h;          /* client area as the window system last reported it */
     int font_px;               /* font size (Ctrl+wheel zoom), kept across detach */
+    long blink_at;             /* when the cursor blink last flipped (ms) */
     long rows_blitted, presents;
 } mc_window;
 
@@ -165,6 +166,31 @@ int mc_window_zoom(mc_window *w, int notches, int *rows, int *cols) {
 
 /* Repaint everything next time (expose, tab switch). */
 void mc_window_damage_all(mc_window *w) { w->paint.full = 1; }
+
+enum { MC_WINDOW_BLINK_MS = 530 };   /* Rust BLINK_INTERVAL */
+
+/* Cursor blink at NOW (ms) for screen S shown at scrollback VIEW: flips the hidden half every
+   530 ms while the cursor blinks and shows. Returns ms until the next flip, -1 when no timer is
+   needed (steady, hidden or scrolled-back cursor: Rust cursor_blink_is_live). */
+long mc_window_blink(mc_window *w, const vt_screen *s, int view, long now) {
+    int vis;
+    vt_screen_cursor(s, 0, 0, &vis);
+    if (!w->on || !vis || view || !(vt_screen_mode(s, VT_MODE_CURSOR_STYLE) & 1)) {
+        w->paint.blink_off = 0;
+        return -1;
+    }
+    if (now - w->blink_at >= MC_WINDOW_BLINK_MS) {
+        w->paint.blink_off = !w->paint.blink_off;
+        w->blink_at = now;
+    }
+    return w->blink_at + MC_WINDOW_BLINK_MS - now;
+}
+
+/* Typing shows the cursor and restarts the blink (Rust forward_key). */
+void mc_window_blink_reset(mc_window *w, long now) {
+    w->paint.blink_off = 0;
+    w->blink_at = now;
+}
 
 /* Paint screen S of tab ID and blit the rows that changed. Rows blitted, or -errno. */
 int mc_window_present(mc_window *w, vt_screen *s, int id) {

@@ -194,6 +194,7 @@ static void mc_host_window_events(void) {
             if (mc_window_key_bytes(&e, vt_screen_mode(t->scr, VT_MODE_APP_CURSOR), &b) && b.n) {
                 mc_tab_send(t, b.p, b.n);
                 mc_mouse_to_bottom(&t->m);   /* typing returns to the live view */
+                mc_window_blink_reset(&mc_h.win, sy_now_ms());
             }
             mc_buf_free(&b);
         } else if ((e.type == GU_EV_BUTTON_DOWN || e.type == GU_EV_BUTTON_UP) && t &&
@@ -238,10 +239,12 @@ static void mc_host_view(mc_tab *t) {
         p->sel_r0 = p->sel_c0 = p->sel_r1 = p->sel_c1 = -1;
 }
 
+/* Present the active tab (the loop turns at least every 50 ms, which paces the cursor blink). */
 static void mc_host_present(void) {
     mc_tab *t = mc_host_tab(mc_h.active);
     if (!mc_window_attached(&mc_h.win) || !t) return;
     mc_host_view(t);
+    mc_window_blink(&mc_h.win, t->scr, t->m.view, sy_now_ms());
     if (mc_window_present(&mc_h.win, t->scr, t->id) < 0) mc_window_detach(&mc_h.win);
 }
 
@@ -632,7 +635,8 @@ static int mc_cli(mc_req *q, mc_conn *c) {
         t = mc_host_tab(mc_h.active);
         for (i = 0; i < o.npos && t; i++)
             mc_window_key_bytes(&ev[i], vt_screen_mode(t->scr, VT_MODE_APP_CURSOR), &b);
-        if (t && b.n) mc_tab_send(t, b.p, b.n);
+        if (t && b.n) { mc_tab_send(t, b.p, b.n); mc_mouse_to_bottom(&t->m); }
+        mc_window_blink_reset(&mc_h.win, sy_now_ms());
         mc_buf_free(&b);
         mc_buf_fmt(q->out, "{\n  \"sent_keys\": %d\n}\n", o.npos);
         return 1;

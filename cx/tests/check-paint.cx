@@ -109,6 +109,14 @@ int main(int argc, char **argv) {
     mc_paint_screen(&p, s);
     ck_expect(at(&p, 5, 6, 0, p.cell_h - 1) == 0xFFFFFF && at(&p, 5, 6, p.cell_w - 1, p.cell_h - 2) == 0xFFFFFF &&
               at(&p, 5, 6, 0, p.cell_h - 3) == 0x000000, "underline cursor: the bottom two rows");
+    feed(s, "\x1b[5 q");
+    p.blink_off = 1;
+    n = mc_paint_screen(&p, s);
+    ck_expect(n == 1 && cell_all(&p, 5, 6, 0x000000), "a blinking style hides the cursor in the off half");
+    feed(s, "\x1b[6 q");
+    mc_paint_screen(&p, s);
+    ck_expect(at(&p, 5, 6, 0, 0) == 0xFFFFFF, "a steady style ignores the blink");
+    p.blink_off = 0;
     feed(s, "\x1b[ q\x1b[?25l\x1b[2J\x1b[H");
     p.sel_r0 = 0; p.sel_c0 = 2; p.sel_r1 = 1; p.sel_c1 = 0;
     mc_paint_screen(&p, s);
