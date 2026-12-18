@@ -1,0 +1,120 @@
+# M3 T3.4: send-mouse / send-wheel / send-ui-mouse / cancel-pointer (Rust src/terminal.rs pointer
+# paths, control_dispatch.rs). Rust 0.2.26 measured: without mouse reporting a left drag selects
+# and copies (route selection), a right click with a selection copies it (clipboard, changed) and
+# without one pastes (clipboard, unchanged); double click takes a word, triple click the row.
+# With ?1002 ?1006 the program gets SGR reports, wheel notches are buttons 64/65; ?1000 alone gets
+# the X10 bytes (release as button 3). The wheel moves the scrollback view without reporting, and
+# a sent key returns to the live view. The probe draws its line at row 0 and echoes input.
+write {dir}/mouse.sh printf '\e[H\e[2J'; printf 'hello world-x/y foo\r\n'; [ -s {dir}/modes ] && printf "$(cat {dir}/modes)"; stty raw -echo; exec cat -v\n
+write {dir}/modes 
+start --cols 80 --rows 24 -e /bin/sh {dir}/mouse.sh
+cli send-mouse --action click --button left --column 1 --row 0
+rc 2
+has the window is detached; attach-gui first
+cli attach-gui
+rc 0
+cli capture-pane
+poll 5000 world-x/y
+# a left drag over "world-x" selects and copies it
+cli send-mouse --action press --button left --column 6 --row 0
+rc 0
+has "route": "selection"
+has "changed": true
+cli send-mouse --action move --button none --column 12 --row 0
+has "route": "selection"
+cli send-mouse --action release --button left --column 12 --row 0
+has "route": "selection"
+cli send-mouse --action click --button right --column 1 --row 3
+has "route": "clipboard"
+has "changed": true
+cli send-mouse --action click --button right --column 1 --row 3
+has "route": "clipboard"
+has "changed": false
+cli capture-pane
+poll 5000 \nworld-x
+# double click takes the word under the pointer
+cli send-mouse --action click --button left --column 2 --row 0
+cli send-mouse --action click --button left --column 2 --row 0
+has "route": "selection"
+cli send-mouse --action click --button right --column 1 --row 3
+cli send-mouse --action click --button right --column 1 --row 3
+cli capture-pane
+poll 5000 world-xhello
+cli send-mouse --action click --button middle --column 2 --row 0
+has "route": "noop"
+has "changed": false
+# refusals
+cli send-mouse --action move --button left --column 1 --row 1
+rc 2
+has move requires --button none; button actions require a button
+cli send-mouse --action bogus --button left --column 1 --row 1
+rc 2
+has invalid mouse action "bogus"; use press, release, move, or click
+cli send-mouse --action release --button left --column 1 --row 1
+rc 2
+has no matching control pointer press for @1
+cli send-mouse --action click --button left --column 999 --row 1
+rc 2
+has is outside
+cli send-wheel --column 1 --row 1 --notches 0
+rc 2
+has --notches must not be zero
+cli send-ui-mouse --action move --button none --column 20 --row 20
+rc 0
+has "injected_events": 1
+# the wheel moves the scrollback view; a key returns to the live screen
+cli send-text \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n
+cli send-wheel --column 2 --row 2 --notches 3
+rc 0
+has "delivered_notches": 3
+has "route": "scrollback"
+cli send-wheel --column 2 --row 2 --notches -5
+has "delivered_notches": -3
+cli send-wheel --column 2 --row 2 --notches 2
+has "delivered_notches": 2
+cli send-keys a
+has "sent_keys": 1
+cli send-wheel --column 2 --row 2 --notches -1
+has "delivered_notches": 0
+has "changed": false
+# SGR reports (?1002 ?1006) in a second tab
+write {dir}/modes \e[?1002h\e[?1006h
+cli new-tab
+rc 0
+cli capture-pane --target @2
+poll 5000 world-x/y
+sleep 300
+cli send-mouse --target @2 --action press --button left --column 4 --row 2
+has "route": "application"
+cli send-mouse --target @2 --action move --button none --column 6 --row 3
+has "route": "application"
+cli send-mouse --target @2 --action press --button left --column 6 --row 3
+rc 2
+has control pointer gesture is already owned by @2
+cli send-mouse --target @2 --action release --button left --column 6 --row 3
+rc 0
+cli send-mouse --target @2 --action click --button right --column 1 --row 1
+cli send-wheel --target @2 --column 2 --row 2 --notches 2
+has "delivered_notches": 2
+has "route": "application"
+cli send-wheel --target @2 --column 2 --row 2 --notches -1
+has "delivered_notches": -1
+cli send-mouse --target @2 --action press --button left --column 1 --row 1
+cli cancel-pointer
+has "cancelled_owner": "@2"
+cli cancel-pointer
+has "cancelled_owner": null
+cli capture-pane --target @2
+poll 5000 ^[[<0;5;3M^[[<32;7;4M^[[<0;7;4m^[[<2;2;2M^[[<2;2;2m^[[<64;3;3M^[[<64;3;3M
+# (the line wraps at the window width, so the tail is checked on its own: the cancel's release)
+has ^[[<0;2;2m
+# X10 bytes (?1000 alone): press, then release as button 3
+write {dir}/modes \e[?1000h
+cli new-tab
+cli capture-pane --target @3
+poll 5000 world-x/y
+sleep 300
+cli send-mouse --target @3 --action click --button left --column 4 --row 2
+has "route": "application"
+cli capture-pane --target @3
+poll 5000 ^[[M %#^[[M#%#

@@ -1,0 +1,322 @@
+/* mc.mouse: pointer input of one terminal tab (M3 T3.4), a port of Rust src/terminal.rs
+ * (handle_pointer_button_checked, pointer_moved_outcome, handle_wheel, report_mouse_checked),
+ * crates/minicon-platform terminal_input.rs (mouse_delivery, mouse_report_bytes, modifier bits)
+ * and crates/minicon-ui-core terminal_selection.rs (word, row and text of a selection).
+ *
+ * Cells are view cells: row R shows screen row R - view (negative rows are scrollback), as the
+ * Rust host shows vt100's screen with its scrollback offset set. Every call says what it did with
+ * a route ("application", "selection", "clipboard", "alternate-screen", "scrollback", "noop")
+ * and returns 1 when something changed. Bytes for the program go to OUT; text the user selected
+ * goes to COPY (the host puts it on the clipboard). */
+#pragma cx module mouse
+#pragma cx use vt.screen
+#pragma cx use mc.buf
+#pragma cx use sys.time
+
+/* modifier bits (gui.ev GU_MOD_* values) */
+enum { MC_MOUSE_SHIFT = 1, MC_MOUSE_CTRL = 2, MC_MOUSE_ALT = 4 };
+enum { MC_MOUSE_LEFT = 0, MC_MOUSE_MIDDLE = 1, MC_MOUSE_RIGHT = 2,
+       MC_MOUSE_WHEEL_UP = 64, MC_MOUSE_WHEEL_DOWN = 65 };
+enum { MC_MOUSE_MULTI_CLICK_MS = 500 };   /* minicon-core click.rs MULTI_CLICK_WINDOW */
+
+typedef struct {
+    int dragging, button;          /* the application owns a press of BUTTON */
+    int has_anchor, anchor_r, anchor_c;   /* where that press was (drag copy) */
+    int has_last, last_r, last_c;  /* last reported cell */
+    int has_sel, sel_ar, sel_ac, sel_br, sel_bc; /* local selection: anchor and focus */
+    int selecting;                 /* a left drag is extending the selection */
+    int view;                      /* scrollback lines shown (0: live screen) */
+    long click_ms;                 /* last left press: time, cell, streak */
+    int click_r, click_c, clicks;
+    int paste;                     /* a right click asked for a clipboard paste */
+} mc_mouse;
+
+static int mc_mouse_mode(const vt_screen *s) {
+    int m = vt_screen_mode(s, VT_MODE_MOUSE);
+    return m == 9 || m == 1000 || m == 1002 || m == 1003 ? m : 0;
+}
+
+/* terminal_input::mouse_report_bytes: 0 when the encoding cannot express the cell. */
+static int mc_mouse_encode(int enc, int code, int col, int row, int pressed, mc_buf *out) {
+    if (enc == 1006) {
+        mc_buf_fmt(out, "\033[<%d;%d;%d%c", code, col + 1, row + 1, pressed ? 'M' : 'm');
+        return 1;
+    }
+    if (!pressed) code = (code & ~3) | 3;
+    if (enc == 1005) {
+        unsigned v[3];
+        int i;
+        v[0] = (unsigned)code + 32; v[1] = (unsigned)col + 33; v[2] = (unsigned)row + 33;
+        mc_buf_str(out, "\033[M");
+        for (i = 0; i < 3; i++) {
+            if (v[i] < 0x80) mc_buf_ch(out, (char)v[i]);
+            else if (v[i] < 0x800) { mc_buf_ch(out, (char)(0xC0 | v[i] >> 6)); mc_buf_ch(out, (char)(0x80 | (v[i] & 0x3F))); }
+            else if (v[i] >= 0xD800 && v[i] < 0xE000) return 0;
+            else {
+                mc_buf_ch(out, (char)(0xE0 | v[i] >> 12));
+                mc_buf_ch(out, (char)(0x80 | (v[i] >> 6 & 0x3F)));
+                mc_buf_ch(out, (char)(0x80 | (v[i] & 0x3F)));
+            }
+        }
+        return 1;
+    }
+    if (col + 33 > 255 || row + 33 > 255) return 0;
+    mc_buf_str(out, "\033[M");
+    mc_buf_ch(out, (char)(32 + code));
+    mc_buf_ch(out, (char)(col + 33));
+    mc_buf_ch(out, (char)(row + 33));
+    return 1;
+}
+
+/* report_mouse_checked: 1 when the application consumes the event; *WROTE when bytes went out. */
+static int mc_mouse_report(mc_mouse *m, const vt_screen *s, int button, int r, int c, int pressed,
+                           int motion, int mods, mc_buf *out, int *wrote) {
+    int mode = mc_mouse_mode(s), reportable, code;
+    *wrote = 0;
+    if ((mods & MC_MOUSE_SHIFT) || !mode) return 0;
+    if (m->view > 0 && !m->dragging) return 0;
+    if (mode == 9) reportable = pressed && !motion;
+    else if (mode == 1003) reportable = 1;
+    else reportable = !motion || m->dragging;
+    if (!reportable) return 0;
+    if (motion && m->has_last && m->last_r == r && m->last_c == c) return 1;
+    code = button | (motion ? 32 : 0) | ((mods & MC_MOUSE_ALT) ? 8 : 0) | ((mods & MC_MOUSE_CTRL) ? 16 : 0);
+    if (!mc_mouse_encode(vt_screen_mode(s, VT_MODE_MOUSE_ENCODING), code, c, r, pressed, out)) return 0;
+    *wrote = 1;
+    m->has_last = 1; m->last_r = r; m->last_c = c;
+    return 1;
+}
+
+/* ---- selection (terminal_selection.rs) ---- */
+
+static const vt_cell *mc_mouse_cell(const vt_screen *s, int view, int r, int c) {
+    return vt_screen_cell(s, r - view, c);
+}
+
+static int mc_mouse_word_char(unsigned cp) {
+    if (cp < 0x80)
+        return (cp >= '0' && cp <= '9') || (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+               cp == '_' || cp == '-' || cp == '.' || cp == '/' || cp == '\\' || cp == ':' || cp == '@' || cp == '~';
+    /* Rust char::is_alphanumeric; the punctuation and space blocks are the common non-letters */
+    if (cp == 0xA0 || (cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x3000 && cp <= 0x303F) ||
+        (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) ||
+        (cp >= 0xFF5B && cp <= 0xFF65) || cp == 0x00D7 || cp == 0x00F7 || (cp >= 0xA1 && cp <= 0xBF))
+        return 0;
+    return 1;
+}
+
+/* 0 whitespace, 1 word, else the punctuation's code point + 2 */
+static unsigned mc_mouse_class(const vt_screen *s, int view, int r, int c) {
+    const vt_cell *x = mc_mouse_cell(s, view, r, c);
+    if (!x || !x->cp || x->cp == ' ' || x->cp == '\t' || x->cp == 0x3000) return 0;
+    return mc_mouse_word_char(x->cp) ? 1 : x->cp + 2;
+}
+
+static int mc_mouse_wide_right(const vt_screen *s, int view, int r, int c) {
+    const vt_cell *x = mc_mouse_cell(s, view, r, c);
+    return x && x->width == 0;
+}
+
+static void mc_mouse_word(mc_mouse *m, const vt_screen *s, int r, int c) {
+    int cols = vt_screen_cols(s), start, end;
+    unsigned cls;
+    while (c > 0 && mc_mouse_wide_right(s, m->view, r, c)) c--;
+    cls = mc_mouse_class(s, m->view, r, c);
+    start = c;
+    while (start > 0) {
+        int prev = start - 1;
+        while (prev > 0 && mc_mouse_wide_right(s, m->view, r, prev)) prev--;
+        if (mc_mouse_class(s, m->view, r, prev) != cls) break;
+        start = prev;
+    }
+    end = c;
+    for (;;) {
+        int e = end + 1 < cols && mc_mouse_wide_right(s, m->view, r, end + 1) ? end + 1 : end;
+        int next = e + 1;
+        if (next >= cols || mc_mouse_class(s, m->view, r, next) != cls) { end = e; break; }
+        end = next;
+    }
+    m->has_sel = 1;
+    m->sel_ar = r; m->sel_ac = start; m->sel_br = r; m->sel_bc = end;
+}
+
+/* The selection normalized (first <= second); 0 when there is none or it covers no text. */
+int mc_mouse_selection(const mc_mouse *m, int *r0, int *c0, int *r1, int *c1) {
+    if (!m->has_sel || (m->sel_ar == m->sel_br && m->sel_ac == m->sel_bc)) return 0;
+    if (m->sel_ar < m->sel_br || (m->sel_ar == m->sel_br && m->sel_ac <= m->sel_bc)) {
+        *r0 = m->sel_ar; *c0 = m->sel_ac; *r1 = m->sel_br; *c1 = m->sel_bc;
+    } else {
+        *r0 = m->sel_br; *c0 = m->sel_bc; *r1 = m->sel_ar; *c1 = m->sel_ac;
+    }
+    return 1;
+}
+
+/* terminal_selection_text: rows joined by CRLF, trailing blanks of each row cut. */
+void mc_mouse_text(const vt_screen *s, int view, int r0, int c0, int r1, int c1, mc_buf *b) {
+    int rows = vt_screen_rows(s), cols = vt_screen_cols(s), r, c;
+    char t[64];
+    if (r0 > r1 || (r0 == r1 && c0 > c1)) { int x = r0; r0 = r1; r1 = x; x = c0; c0 = c1; c1 = x; }
+    if (r0 >= rows) r0 = rows - 1;
+    if (r1 >= rows) r1 = rows - 1;
+    if (c0 >= cols) c0 = cols - 1;
+    if (c1 >= cols) c1 = cols - 1;
+    for (r = r0; r <= r1; r++) {
+        long keep = b->n;
+        int first = r == r0 ? c0 : 0, last = r == r1 ? c1 : cols - 1;
+        for (c = first; c <= last; c++) {
+            const vt_cell *x = mc_mouse_cell(s, view, r, c);
+            if (x && x->width == 0) continue;
+            if (x && x->cp) {
+                long n = vt_cell_text(s, x, t, (long)sizeof t);
+                mc_buf_put(b, t, n);
+                if (x->cp != ' ' || x->mk) keep = b->n;   /* trailing blanks are cut */
+            } else mc_buf_ch(b, ' ');
+        }
+        b->n = keep;
+        if (r != r1) mc_buf_str(b, "\r\n");
+    }
+}
+
+static void mc_mouse_copy(const mc_mouse *m, const vt_screen *s, mc_buf *copy) {
+    int r0, c0, r1, c1;
+    if (mc_mouse_selection(m, &r0, &c0, &r1, &c1)) mc_mouse_text(s, m->view, r0, c0, r1, c1, copy);
+}
+
+/* ---- the gestures ---- */
+
+/* A press or release of BUTTON (MC_MOUSE_LEFT/MIDDLE/RIGHT) at view cell (R, C). */
+int mc_mouse_button(mc_mouse *m, const vt_screen *s, int button, int pressed, int r, int c, int mods,
+                    mc_buf *out, mc_buf *copy, const char **route) {
+    int wrote, had = m->has_sel, osel[5], was_selecting = m->selecting;
+    osel[0] = m->sel_ar; osel[1] = m->sel_ac; osel[2] = m->sel_br; osel[3] = m->sel_bc; osel[4] = had;
+    if (pressed) {
+        if (mc_mouse_report(m, s, button, r, c, 1, 0, mods, out, &wrote)) {
+            m->dragging = 1;
+            m->button = button;
+            m->has_anchor = 1; m->anchor_r = r; m->anchor_c = c;
+            m->has_sel = 0;
+            *route = "application";
+            return wrote;
+        }
+    } else if (m->dragging) {
+        int held = m->button;
+        if (held == MC_MOUSE_LEFT && m->has_anchor && (m->anchor_r != r || m->anchor_c != c))
+            mc_mouse_text(s, m->view, m->anchor_r, m->anchor_c, r, c, copy);
+        m->has_anchor = 0;
+        mc_mouse_report(m, s, held, r, c, 0, 0, mods, out, &wrote);
+        m->dragging = 0;
+        *route = "application";
+        return wrote;
+    }
+    *route = button == MC_MOUSE_LEFT ? "selection" : button == MC_MOUSE_RIGHT && pressed ? "clipboard" : "noop";
+    if (button == MC_MOUSE_LEFT && pressed) {
+        long now = (long)(sy_mono_ns() / 1000000);
+        if (m->clicks && m->click_r == r && m->click_c == c && now - m->click_ms <= MC_MOUSE_MULTI_CLICK_MS)
+            m->clicks = m->clicks % 3 + 1;
+        else m->clicks = 1;
+        m->click_ms = now; m->click_r = r; m->click_c = c;
+        if (m->clicks == 1) {
+            m->has_sel = 1; m->sel_ar = m->sel_br = r; m->sel_ac = m->sel_bc = c;
+            m->selecting = 1;
+        } else if (m->clicks == 2) {
+            mc_mouse_word(m, s, r, c);
+            m->selecting = 0;
+        } else {
+            m->has_sel = 1; m->sel_ar = m->sel_br = r; m->sel_ac = 0; m->sel_bc = vt_screen_cols(s) - 1;
+            m->selecting = 0;
+        }
+    } else if (button == MC_MOUSE_LEFT) {
+        int r0, c0, r1, c1;
+        m->selecting = 0;
+        if (mc_mouse_selection(m, &r0, &c0, &r1, &c1)) mc_mouse_copy(m, s, copy);
+        else m->has_sel = 0;
+    } else if (button == MC_MOUSE_RIGHT && pressed) {
+        int r0, c0, r1, c1;
+        if (mc_mouse_selection(m, &r0, &c0, &r1, &c1)) { mc_mouse_copy(m, s, copy); m->has_sel = 0; }
+        else m->paste = 1;
+    }
+    return was_selecting != m->selecting || had != m->has_sel ||
+           (had && (osel[0] != m->sel_ar || osel[1] != m->sel_ac || osel[2] != m->sel_br || osel[3] != m->sel_bc));
+}
+
+/* The pointer moved to view cell (R, C). */
+int mc_mouse_move(mc_mouse *m, const vt_screen *s, int r, int c, int mods, mc_buf *out, const char **route) {
+    int wrote;
+    if (m->dragging) {
+        mc_mouse_report(m, s, m->button, r, c, 1, 1, mods, out, &wrote);
+        *route = "application";
+        return wrote;
+    }
+    if (m->selecting) {
+        int changed = m->has_sel && (m->sel_br != r || m->sel_bc != c);
+        if (m->has_sel) { m->sel_br = r; m->sel_bc = c; }
+        *route = "selection";
+        return changed;
+    }
+    if (mc_mouse_mode(s) == 1003) {
+        mc_mouse_report(m, s, 3, r, c, 1, 1, mods, out, &wrote);
+        *route = "application";
+        return wrote;
+    }
+    *route = "noop";
+    return 0;
+}
+
+/* NOTCHES of wheel at view cell (R, C) (positive: up, toward older output). *DELIVERED is the
+   signed count that took effect. */
+int mc_mouse_wheel(mc_mouse *m, const vt_screen *s, int r, int c, int notches, int mods, mc_buf *out,
+                   const char **route, int *delivered) {
+    int up = notches > 0, count = notches < 0 ? -notches : notches, i, n = 0, before, sb;
+    if (count < 1) count = 1;
+    if (count > 32) count = 32;
+    if (mc_mouse_mode(s) && !(mods & MC_MOUSE_SHIFT)) {
+        for (i = 0; i < count; i++) {
+            int wrote;
+            mc_mouse_report(m, s, up ? MC_MOUSE_WHEEL_UP : MC_MOUSE_WHEEL_DOWN, r, c, 1, 0, mods, out, &wrote);
+            n += wrote;
+        }
+        *route = "application";
+        *delivered = up ? n : -n;
+        return n != 0;
+    }
+    if (vt_screen_mode(s, VT_MODE_ALT_SCREEN)) {
+        int app = vt_screen_mode(s, VT_MODE_APP_CURSOR);
+        for (i = 0; i < count; i++) mc_buf_str(out, app ? (up ? "\033OA" : "\033OB") : (up ? "\033[A" : "\033[B"));
+        *route = "alternate-screen";
+        *delivered = up ? count : -count;
+        return 1;
+    }
+    before = m->view;
+    sb = vt_screen_scrollback(s);
+    m->view += up ? count : -count;
+    if (m->view < 0) m->view = 0;
+    if (m->view > sb) m->view = sb;
+    *route = "scrollback";
+    *delivered = m->view - before;
+    return m->view != before;
+}
+
+/* Back to the live screen (typing, pasting). */
+void mc_mouse_to_bottom(mc_mouse *m) { m->view = 0; }
+
+/* New output arrived: the screen pushed GREW lines into scrollback. A scrolled view stays on the
+   same history lines, and a finished selection is dropped (Rust publish path). */
+void mc_mouse_output(mc_mouse *m, const vt_screen *s, int grew) {
+    if (m->view > 0) {
+        m->view += grew;
+        if (m->view > vt_screen_scrollback(s)) m->view = vt_screen_scrollback(s);
+    }
+    if (!m->selecting) m->has_sel = 0;
+}
+
+/* cancel-pointer: a gesture the application owns gets its release. 1 when one was open. */
+int mc_mouse_cancel(mc_mouse *m, const vt_screen *s, mc_buf *out) {
+    int open = m->dragging, wrote;
+    if (open) {
+        int r = m->has_last ? m->last_r : 0, c = m->has_last ? m->last_c : 0;
+        mc_mouse_report(m, s, m->button, r, c, 0, 0, 0, out, &wrote);   /* still dragging here */
+    }
+    m->dragging = 0;
+    m->selecting = 0;
+    return open;
+}

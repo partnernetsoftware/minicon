@@ -28,6 +28,10 @@ typedef struct {
     int full;                   /* repaint every row next time */
     long rows_painted, frames;
     unsigned char *mark;        /* rows painted since the presenter last cleared them */
+    int view;                   /* scrollback lines shown above the screen (0: live screen) */
+    int sel_r0, sel_c0, sel_r1, sel_c1; /* selection in view rows, normalized; sel_r0 < 0: none */
+    int cur_style;              /* DECSCUSR style last painted */
+    int painted_view, painted_sel[4];
 } mc_paint;
 
 static const uint32_t mc_paint_std_ansi[16] = {
@@ -100,6 +104,9 @@ void mc_paint_init(mc_paint *p, fg_set *fonts, int size_px) {
     memcpy(p->ansi, mc_paint_std_ansi, sizeof p->ansi);
     p->cur_row = -1;
     p->full = 1;
+    p->sel_r0 = -1;
+    p->painted_sel[0] = -1;
+    p->cur_style = 1;
 }
 
 void mc_paint_free(mc_paint *p) {
@@ -174,12 +181,19 @@ static int mc_paint_glyph_of(mc_paint *p, unsigned cp, fg_glyph_t *g) {
     return fg_glyph(p->fonts, cp, p->size_px, g) == 1;
 }
 
-/* Paint row R of screen S. */
+static int mc_paint_selected(const mc_paint *p, int r, int c) {
+    if (p->sel_r0 < 0 || r < p->sel_r0 || r > p->sel_r1) return 0;
+    if (r == p->sel_r0 && c < p->sel_c0) return 0;
+    if (r == p->sel_r1 && c > p->sel_c1) return 0;
+    return 1;
+}
+
+/* Paint view row R of screen S (source row R - view: negative rows are scrollback). */
 static void mc_paint_row(mc_paint *p, const vt_screen *s, int r) {
-    int c, y0 = r * p->cell_h;
+    int c, y0 = r * p->cell_h, src = r - p->view;
     mc_paint_fill(p, 0, y0, p->w, p->cell_h, p->bg);
     for (c = 0; c < p->cols; c++) {
-        const vt_cell *cell = vt_screen_cell(s, r, c);
+        const vt_cell *cell = vt_screen_cell(s, src, c);
         uint32_t fg, bg, t;
         int x0 = c * p->cell_w, span;
         fg_glyph_t g;
@@ -187,6 +201,7 @@ static void mc_paint_row(mc_paint *p, const vt_screen *s, int r) {
         span = cell->width == 2 ? 2 * p->cell_w : p->cell_w;
         fg = mc_paint_resolve(cell->fg, p->fg, p->ansi, (cell->attr & VT_ATTR_BOLD) != 0);
         bg = mc_paint_resolve(cell->bg, p->bg, p->ansi, 0);
+        if (mc_paint_selected(p, r, c)) { t = fg; fg = bg; bg = t; }     /* Rust: before inverse */
         if (cell->attr & VT_ATTR_INVERSE) { t = fg; fg = bg; bg = t; }
         if (cell->attr & VT_ATTR_DIM) fg = mc_paint_mix(fg, bg, 0.55f);
         if (bg != p->bg) mc_paint_fill(p, x0, y0, span, p->cell_h, bg);
@@ -196,11 +211,20 @@ static void mc_paint_row(mc_paint *p, const vt_screen *s, int r) {
     }
 }
 
-/* Block cursor over (ROW, COL) with the cell's glyph in the background colour. */
-static void mc_paint_cursor(mc_paint *p, const vt_screen *s, int row, int col) {
+/* The cursor over (ROW, COL) in DECSCUSR STYLE: a block with the cell's glyph in the background
+   colour (1, 2), an underline (3, 4) or a bar (5, 6) two pixels thick (Rust CURSOR_THICKNESS). */
+static void mc_paint_cursor(mc_paint *p, const vt_screen *s, int row, int col, int style) {
     const vt_cell *cell = vt_screen_cell(s, row, col);
     int span = cell && cell->width == 2 ? 2 * p->cell_w : p->cell_w;
     fg_glyph_t g;
+    if (style == 3 || style == 4) {
+        mc_paint_fill(p, col * p->cell_w, row * p->cell_h + p->cell_h - 2, span, 2, p->cursor);
+        return;
+    }
+    if (style == 5 || style == 6) {
+        mc_paint_fill(p, col * p->cell_w, row * p->cell_h, 2, p->cell_h, p->cursor);
+        return;
+    }
     mc_paint_fill(p, col * p->cell_w, row * p->cell_h, span, p->cell_h, p->cursor);
     if (cell && cell->cp && mc_paint_glyph_of(p, cell->cp, &g))
         mc_paint_glyph(p, &g, col * p->cell_w, row * p->cell_h, span, p->bg, 0);
@@ -208,24 +232,35 @@ static void mc_paint_cursor(mc_paint *p, const vt_screen *s, int row, int col) {
 
 /* Bring the framebuffer up to date with S (sized with mc_paint_size first). Rows painted. */
 int mc_paint_screen(mc_paint *p, vt_screen *s) {
-    int r, n = 0, cr, cc, vis, show, moved;
+    int r, n = 0, cr, cc, vis, show, moved, style;
     if (!p->px) return 0;
     vt_screen_cursor(s, &cr, &cc, &vis);
     if (cc >= p->cols) cc = p->cols - 1;
-    show = vis && cr >= 0 && cr < p->rows;
-    moved = show != p->cur_shown || cr != p->cur_row || cc != p->cur_col;
+    style = vt_screen_mode(s, VT_MODE_CURSOR_STYLE);
+    /* Rust cursor_visible: no cursor while scrolled back. Blink is not animated (always on). */
+    show = vis && !p->view && cr >= 0 && cr < p->rows;
+    moved = show != p->cur_shown || cr != p->cur_row || cc != p->cur_col || style != p->cur_style;
+    /* Scrolling or a new selection repaints everything (one frame per gesture step). */
+    if (p->view != p->painted_view || p->sel_r0 != p->painted_sel[0] || p->sel_c0 != p->painted_sel[1] ||
+        p->sel_r1 != p->painted_sel[2] || p->sel_c1 != p->painted_sel[3]) p->full = 1;
+    if (p->view && !p->full)   /* dirty flags name screen rows, not view rows */
+        for (r = 0; r < p->rows; r++) if (vt_screen_dirty(s, r)) { p->full = 1; break; }
     for (r = 0; r < p->rows; r++) {
         int cursor_row = moved && ((p->cur_shown && r == p->cur_row) || (show && r == cr));
         if (p->full || vt_screen_dirty(s, r) || cursor_row) {
             mc_paint_row(p, s, r);
             p->mark[r] = 1;
             n++;
-            if (show && r == cr) mc_paint_cursor(p, s, cr, cc);
+            if (show && r == cr) mc_paint_cursor(p, s, cr, cc, style);
         }
     }
     p->cur_shown = show;
     p->cur_row = cr;
     p->cur_col = cc;
+    p->cur_style = style;
+    p->painted_view = p->view;
+    p->painted_sel[0] = p->sel_r0; p->painted_sel[1] = p->sel_c0;
+    p->painted_sel[2] = p->sel_r1; p->painted_sel[3] = p->sel_c1;
     p->full = 0;
     vt_screen_clear_dirty(s);
     p->rows_painted += n;

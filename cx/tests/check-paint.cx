@@ -98,6 +98,34 @@ int main(int argc, char **argv) {
     n = mc_paint_screen(&p, s);
     ck_expect(n == 2 && cell_all(&p, 4, 6, 0x000000) && cell_all(&p, 5, 6, 0xFFFFFF), "the cursor moves and its old cell is cleaned");
     ck_end();
+
+    /* cursor styles (DECSCUSR), selection and the scrollback view */
+    ck_begin();
+    feed(s, "\x1b[6 q");
+    n = mc_paint_screen(&p, s);
+    ck_expect(n == 1 && at(&p, 5, 6, 0, 0) == 0xFFFFFF && at(&p, 5, 6, 1, p.cell_h - 1) == 0xFFFFFF &&
+              at(&p, 5, 6, 2, 0) == 0x000000, "a style change repaints the row: bar two pixels wide");
+    feed(s, "\x1b[4 q");
+    mc_paint_screen(&p, s);
+    ck_expect(at(&p, 5, 6, 0, p.cell_h - 1) == 0xFFFFFF && at(&p, 5, 6, p.cell_w - 1, p.cell_h - 2) == 0xFFFFFF &&
+              at(&p, 5, 6, 0, p.cell_h - 3) == 0x000000, "underline cursor: the bottom two rows");
+    feed(s, "\x1b[ q\x1b[?25l\x1b[2J\x1b[H");
+    p.sel_r0 = 0; p.sel_c0 = 2; p.sel_r1 = 1; p.sel_c1 = 0;
+    mc_paint_screen(&p, s);
+    ck_expect(cell_all(&p, 0, 1, 0x000000) && cell_all(&p, 0, 2, 0xF0F0F0) && cell_all(&p, 0, 99, 0xF0F0F0) &&
+              cell_all(&p, 1, 0, 0xF0F0F0) && cell_all(&p, 1, 1, 0x000000), "selection swaps colours from its start to its end");
+    p.sel_r0 = p.sel_c0 = p.sel_r1 = p.sel_c1 = -1;
+    feed(s, "\x1b[42m \x1b[0m");
+    for (i = 0; i < 30; i++) feed(s, "\r\n");
+    mc_paint_screen(&p, s);
+    ck_expect(cell_all(&p, 0, 0, 0x000000), "the green cell scrolled off the screen");
+    p.view = 1;
+    n = mc_paint_screen(&p, s);
+    ck_expect(n == 30 && cell_all(&p, 0, 0, 0x00CD00), "a view of one line shows it again at the top, whole frame");
+    p.view = 0;
+    mc_paint_screen(&p, s);
+    ck_expect(cell_all(&p, 0, 0, 0x000000), "view 0 is the live screen");
+    ck_end();
     mc_paint_free(&p);
     vt_screen_free(s);
 

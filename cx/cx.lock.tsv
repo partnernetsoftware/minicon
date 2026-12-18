@@ -1,4 +1,5 @@
 # MiniCon cx build pin: the cx.com release and the cx-pkgs commit it builds against.
-# cx-pkgs 2d33be3 = main with G3 (Windows named pipes), G23 (sy_pty_slave), pkgs/font, pkgs/gui, pkgs/png.
+# cx-pkgs 54fda8b = main with G3 (Windows named pipes), G23 (sy_pty_slave), pkgs/font, pkgs/gui, pkgs/png,
+# G27 (vt.screen 0.3.0: mouse encoding, DECSCUSR cursor style).
 cx	0.5.136
-cx-pkgs	2d33be387223ecdfdd2314152c0c2d1dad050a65
+cx-pkgs	54fda8bf606f5a0e825ff35eb7e02af69dbb09cf

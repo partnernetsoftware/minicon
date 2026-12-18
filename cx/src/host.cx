@@ -19,6 +19,8 @@
 #pragma cx use mc.tab
 #pragma cx use mc.workspace
 #pragma cx use mc.window
+#pragma cx use mc.mouse
+#pragma cx use gui.gui
 #pragma cx use gui.ev
 
 enum { MC_MAX_TABS = 64, MC_MAX_CONNS = 64, MC_WAIT_DEFAULT_MS = 10000 };
@@ -49,6 +51,8 @@ typedef struct {
     long snapshot_due, snapshot_fed;
     int closing;
     mc_window win;        /* the one window (M3); detached when win.on is 0 */
+    int pointer_owner;    /* @ID holding a send-mouse press, 0 none (Rust control_pointer_owner) */
+    int paste_tab;        /* @ID waiting for the clipboard text of a right click, 0 none */
 } mc_host;
 
 static mc_host mc_h;
@@ -132,6 +136,53 @@ static void mc_host_regrid(void) {
 
 /* ---- the window (M3): events in, the active tab out ---- */
 
+/* Window pixel (X, Y) as a view cell, clamped to the grid (Rust hit_test). */
+static void mc_host_cell(int x, int y, int *row, int *col) {
+    int cw = mc_h.win.paint.cell_w > 0 ? mc_h.win.paint.cell_w : 1, ch = mc_h.win.paint.cell_h > 0 ? mc_h.win.paint.cell_h : 1;
+    *row = y < 0 ? 0 : y / ch;
+    *col = x < 0 ? 0 : x / cw;
+    if (*row > mc_h.rows - 1) *row = mc_h.rows - 1;
+    if (*col > mc_h.cols - 1) *col = mc_h.cols - 1;
+}
+
+/* Paste TEXT into T the way send-paste does: ESC dropped, bracketed when the program asked. */
+static void mc_host_paste(mc_tab *t, const char *text, long n) {
+    long i;
+    int br = vt_screen_mode(t->scr, VT_MODE_BRACKETED_PASTE);
+    if (br) mc_tab_send(t, "\033[200~", 6);
+    for (i = 0; i < n; i++) if (text[i] != '\033') mc_tab_send(t, text + i, 1);
+    if (br) mc_tab_send(t, "\033[201~", 6);
+    mc_mouse_to_bottom(&t->m);
+}
+
+/* One pointer step on tab T: KIND 0 button, 1 move, 2 wheel (NOTCHES). Program bytes go to the
+   tab, a selection to the clipboard, a right click without selection asks for a paste.
+   Returns whether something changed; *ROUTE says where it went. */
+static int mc_host_pointer_route(mc_tab *t, int kind, int button, int pressed, int row, int col, int mods,
+                                 int notches, int *delivered, const char **route) {
+    mc_buf out = {0}, copy = {0};
+    int changed, d = 0;
+    if (kind == 0) changed = mc_mouse_button(&t->m, t->scr, button, pressed, row, col, mods, &out, &copy, route);
+    else if (kind == 1) changed = mc_mouse_move(&t->m, t->scr, row, col, mods, &out, route);
+    else changed = mc_mouse_wheel(&t->m, t->scr, row, col, notches, mods, &out, route, &d);
+    if (delivered) *delivered = d;
+    if (out.n) mc_tab_send(t, out.p, out.n);
+    if (copy.n && mc_window_attached(&mc_h.win)) gu_clip_set(&mc_h.win.win, 0, copy.p, copy.n);
+    if (t->m.paste) {
+        t->m.paste = 0;
+        if (mc_window_attached(&mc_h.win) && gu_clip_request(&mc_h.win.win, 0) == 0) mc_h.paste_tab = t->id;
+    }
+    mc_buf_free(&out);
+    mc_buf_free(&copy);
+    return changed;
+}
+
+static int mc_host_pointer(mc_tab *t, int kind, int button, int pressed, int row, int col, int mods,
+                           int notches, int *delivered) {
+    const char *route;
+    return mc_host_pointer_route(t, kind, button, pressed, row, col, mods, notches, delivered, &route);
+}
+
 /* Handle every queued window event. */
 static void mc_host_window_events(void) {
     gu_event e;
@@ -140,9 +191,30 @@ static void mc_host_window_events(void) {
         mc_tab *t = mc_host_tab(mc_h.active);
         if (e.type == GU_EV_KEY_DOWN && t) {
             mc_buf b = {0};
-            if (mc_window_key_bytes(&e, vt_screen_mode(t->scr, VT_MODE_APP_CURSOR), &b) && b.n)
+            if (mc_window_key_bytes(&e, vt_screen_mode(t->scr, VT_MODE_APP_CURSOR), &b) && b.n) {
                 mc_tab_send(t, b.p, b.n);
+                mc_mouse_to_bottom(&t->m);   /* typing returns to the live view */
+            }
             mc_buf_free(&b);
+        } else if ((e.type == GU_EV_BUTTON_DOWN || e.type == GU_EV_BUTTON_UP) && t &&
+                   e.button >= GU_BUTTON_LEFT && e.button <= GU_BUTTON_RIGHT) {
+            int row, col;
+            mc_host_cell(e.x, e.y, &row, &col);
+            mc_host_pointer(t, 0, e.button - GU_BUTTON_LEFT, e.type == GU_EV_BUTTON_DOWN, row, col, e.mods, 0, 0);
+        } else if (e.type == GU_EV_MOTION && t) {
+            int row, col;
+            mc_host_cell(e.x, e.y, &row, &col);
+            mc_host_pointer(t, 1, 0, 0, row, col, e.mods, 0, 0);
+        } else if (e.type == GU_EV_SCROLL && t && e.dy) {
+            int row, col, d;
+            mc_host_cell(e.x, e.y, &row, &col);
+            mc_host_pointer(t, 2, 0, 0, row, col, e.mods, e.dy, &d);
+        } else if (e.type == GU_EV_CLIP_TEXT && mc_h.paste_tab) {
+            mc_tab *pt = mc_host_tab(mc_h.paste_tab);
+            long n = 0;
+            const char *text = gu_clip_text(&mc_h.win.win, &n);
+            if (pt && text && n > 0) mc_host_paste(pt, text, n);
+            mc_h.paste_tab = 0;
         } else if (e.type == GU_EV_RESIZE) {
             int rows, cols;
             mc_window_cells(&mc_h.win, e.w, e.h, &rows, &cols);
@@ -156,9 +228,18 @@ static void mc_host_window_events(void) {
     if (r < 0) mc_window_detach(&mc_h.win);   /* the display went away: keep the sessions */
 }
 
+/* The frame shows T's scrollback view and selection. */
+static void mc_host_view(mc_tab *t) {
+    mc_paint *p = &mc_h.win.paint;
+    p->view = t->m.view;
+    if (!mc_mouse_selection(&t->m, &p->sel_r0, &p->sel_c0, &p->sel_r1, &p->sel_c1))
+        p->sel_r0 = p->sel_c0 = p->sel_r1 = p->sel_c1 = -1;
+}
+
 static void mc_host_present(void) {
     mc_tab *t = mc_host_tab(mc_h.active);
     if (!mc_window_attached(&mc_h.win) || !t) return;
+    mc_host_view(t);
     if (mc_window_present(&mc_h.win, t->scr, t->id) < 0) mc_window_detach(&mc_h.win);
 }
 
@@ -293,15 +374,15 @@ static const char *mc_cli_usage =
     "       --target self uses this Console child's MINICON_TAB_ID\n";
 
 static const char *mc_cli_windowed[] = {
-    "ui-snapshot", "perf-stats", "reset-perf-stats", "cancel-pointer",
-    "send-ui-ime", "send-ui-mouse", "send-mouse", "send-wheel", 0
+    "ui-snapshot", "perf-stats", "reset-perf-stats", "send-ui-ime", 0
 };
 
 /* Options shared by the cli verbs: --target, --timeout-ms, --parent, --file, --max-bytes,
    --output; the rest are positional. Returns the positional count, -1 after an error. */
 typedef struct {
-    const char *target, *parent, *file, *output;
-    long timeout_ms, max_bytes, cols, rows, width, height;
+    const char *target, *parent, *file, *output, *action, *button;
+    long timeout_ms, max_bytes, cols, rows, width, height, column, row, notches;
+    int ctrl;
     int npos;
     char *pos[64];
 } mc_opts;
@@ -311,6 +392,7 @@ static int mc_cli_opts(mc_req *q, mc_opts *o) {
     memset(o, 0, sizeof *o);
     o->timeout_ms = MC_WAIT_DEFAULT_MS;
     o->max_bytes = -1;
+    o->column = o->row = -1;
     for (i = q->at; i < q->argc; i++) {
         char *a = q->argv[i];
         const char **slot = 0;
@@ -325,6 +407,12 @@ static int mc_cli_opts(mc_req *q, mc_opts *o) {
         else if (!strcmp(a, "--rows")) num = &o->rows;
         else if (!strcmp(a, "--width")) num = &o->width;
         else if (!strcmp(a, "--height")) num = &o->height;
+        else if (!strcmp(a, "--action")) slot = &o->action;
+        else if (!strcmp(a, "--button")) slot = &o->button;
+        else if (!strcmp(a, "--column")) num = &o->column;
+        else if (!strcmp(a, "--row")) num = &o->row;
+        else if (!strcmp(a, "--notches")) num = &o->notches;
+        else if (!strcmp(a, "--ctrl")) { o->ctrl = 1; continue; }
         else if (a[0] == '-' && a[1] == '-' && a[2]) { mc_fail(q, "cli", "unexpected argument \"%s\"", a); return -1; }
         else { if (o->npos < 64) o->pos[o->npos++] = a; continue; }
         if (i + 1 >= q->argc) { mc_fail(q, "cli", "%s needs a value", a); return -1; }
@@ -333,7 +421,7 @@ static int mc_cli_opts(mc_req *q, mc_opts *o) {
         else {
             char *end;
             *num = strtol(q->argv[i], &end, 10);
-            if (*end || *num < 0) { mc_fail(q, "cli", "%s needs a number, got \"%s\"", a, q->argv[i]); return -1; }
+            if (*end || !q->argv[i][0] || (*num < 0 && num != &o->notches)) { mc_fail(q, "cli", "%s needs a number, got \"%s\"", a, q->argv[i]); return -1; }
         }
     }
     return o->npos;
@@ -353,6 +441,111 @@ static int mc_cli_text(mc_req *q, mc_opts *o, mc_buf *text) {
     if (o->npos != 1) { mc_fail(q, "cli", "%s takes one TEXT or --file PATH", q->argv[q->at - 1]); return -1; }
     mc_buf_str(text, o->pos[0]);
     return 0;
+}
+
+/* --action and --button of send-mouse / send-ui-mouse: action 0 press, 1 release, 2 move,
+   3 click; button -1 none, else MC_MOUSE_*. 0, or -1 after an error. */
+static int mc_cli_mouse_args(mc_req *q, const char *verb, mc_opts *o, int *action, int *button) {
+    static const char *acts[] = {"press", "release", "move", "click", 0};
+    int i;
+    if (!o->action) { mc_fail(q, "cli", "--action requires a value"); return -1; }
+    for (i = 0; acts[i] && strcmp(acts[i], o->action); i++) {}
+    if (!acts[i]) { mc_fail(q, "cli", "invalid mouse action \"%s\"; use press, release, move, or click", o->action); return -1; }
+    *action = i;
+    if (!o->button) { mc_fail(q, "cli", "--button requires a value"); return -1; }
+    if (!strcmp(o->button, "none")) *button = -1;
+    else if (!strcmp(o->button, "left")) *button = MC_MOUSE_LEFT;
+    else if (!strcmp(o->button, "middle")) *button = MC_MOUSE_MIDDLE;
+    else if (!strcmp(o->button, "right")) *button = MC_MOUSE_RIGHT;
+    else { mc_fail(q, "cli", "invalid mouse button \"%s\"; use none, left, middle, or right", o->button); return -1; }
+    if (o->column < 0) { mc_fail(q, "cli", "--column requires a value"); return -1; }
+    if (o->row < 0) { mc_fail(q, "cli", "--row requires a value"); return -1; }
+    if ((*action == 2) != (*button < 0)) {
+        mc_fail(q, "cli", "%s move requires --button none; button actions require a button", verb);
+        return -1;
+    }
+    return 0;
+}
+
+/* send-mouse, send-ui-mouse, send-wheel, cancel-pointer (Rust control_dispatch.rs). */
+static void mc_cli_pointer(mc_req *q, const char *verb, mc_opts *o) {
+    mc_tab *t;
+    int action, button, changed = 0, d = 0, row, col;
+    const char *route = "noop", *r2;
+    if (!mc_window_attached(&mc_h.win)) { mc_fail(q, "cli", "the window is detached; attach-gui first"); return; }
+    if (!strcmp(verb, "cancel-pointer")) {
+        int owner = mc_h.pointer_owner, i;
+        for (i = 0; i < mc_h.ntabs; i++) {
+            mc_buf out = {0};
+            mc_tab *x = &mc_h.tabs[i];
+            mc_mouse_cancel(&x->m, x->scr, &out);
+            if (out.n) mc_tab_send(x, out.p, out.n);
+            mc_buf_free(&out);
+        }
+        mc_h.pointer_owner = 0;
+        if (owner) mc_buf_fmt(q->out, "{\n  \"cancelled_owner\": \"@%d\"\n}\n", owner);
+        else mc_buf_str(q->out, "{\n  \"cancelled_owner\": null\n}\n");
+        return;
+    }
+    if (!strcmp(verb, "send-ui-mouse")) {
+        /* window logical pixels; the cx window is all terminal, so it lands on the active tab */
+        int events;
+        if (o->target) { mc_fail(q, "cli", "unexpected argument \"--target\""); return; }
+        if (mc_cli_mouse_args(q, verb, o, &action, &button) < 0) return;
+        if (o->column > 65535 || o->row > 65535) { mc_fail(q, "cli", "--column and --row must be 0 to 65535"); return; }
+        t = mc_host_tab(mc_h.active);
+        mc_host_cell((int)o->column, (int)o->row, &row, &col);
+        events = action == 1 ? 1 : action == 3 ? 3 : action == 0 ? 2 : 1;
+        if (t) {
+            if (action != 1) mc_host_pointer(t, 1, 0, 0, row, col, 0, 0, 0);
+            if (action == 0 || action == 3) mc_host_pointer(t, 0, button, 1, row, col, 0, 0, 0);
+            if (action == 1 || action == 3) mc_host_pointer(t, 0, button, 0, row, col, 0, 0, 0);
+        }
+        mc_buf_fmt(q->out, "{\n  \"injected_events\": %d\n}\n", events);
+        return;
+    }
+    if (!strcmp(verb, "send-wheel")) {
+        if (o->column < 0) { mc_fail(q, "cli", "--column requires a value"); return; }
+        if (o->row < 0) { mc_fail(q, "cli", "--row requires a value"); return; }
+        if (o->notches < -32768 || o->notches > 32767) { mc_fail(q, "cli", "--notches must be a signed 16-bit integer"); return; }
+        if (!o->notches) { mc_fail(q, "cli", "--notches must not be zero"); return; }
+        if (o->ctrl) { mc_fail(q, "cli", "send-wheel --ctrl (font zoom) is not in this MiniCon cx build yet (plan M3)"); return; }
+        if (!(t = mc_target(q, o->target))) return;
+    } else {
+        if (mc_cli_mouse_args(q, verb, o, &action, &button) < 0) return;
+        if (!(t = mc_target(q, o->target))) return;
+        if ((action == 0 || action == 3) && mc_h.pointer_owner) {
+            mc_fail(q, "cli", "control pointer gesture is already owned by @%d", mc_h.pointer_owner);
+            return;
+        }
+        if (action == 1 && mc_h.pointer_owner != t->id) { mc_fail(q, "cli", "no matching control pointer press for @%d", t->id); return; }
+        if (action == 2 && mc_h.pointer_owner && mc_h.pointer_owner != t->id) {
+            mc_fail(q, "cli", "control pointer gesture is owned by @%d", mc_h.pointer_owner);
+            return;
+        }
+    }
+    if (o->row >= vt_screen_rows(t->scr) || o->column >= vt_screen_cols(t->scr)) {
+        if (action == 1 && strcmp(verb, "send-wheel")) mc_h.pointer_owner = 0;
+        mc_fail(q, "cli", "mouse cell %ld,%ld is outside %dx%d", o->row, o->column, vt_screen_rows(t->scr), vt_screen_cols(t->scr));
+        return;
+    }
+    row = (int)o->row; col = (int)o->column;
+    if (!strcmp(verb, "send-wheel")) {
+        changed = mc_host_pointer_route(t, 2, 0, 0, row, col, 0, (int)o->notches, &d, &route);
+        mc_buf_fmt(q->out, "{\n  \"delivered_notches\": %d,\n  \"route\": \"%s\",\n  \"changed\": %s\n}\n",
+                   d, route, changed ? "true" : "false");
+        return;
+    }
+    if (action == 2) changed = mc_host_pointer_route(t, 1, 0, 0, row, col, 0, 0, 0, &route);
+    else if (action == 3) {
+        changed = mc_host_pointer_route(t, 0, button, 1, row, col, 0, 0, 0, &route);
+        changed |= mc_host_pointer_route(t, 0, button, 0, row, col, 0, 0, 0, &r2);
+        if (!strcmp(route, "noop")) route = r2;
+    } else changed = mc_host_pointer_route(t, 0, button, action == 0, row, col, 0, 0, 0, &route);
+    if (action == 1) mc_h.pointer_owner = 0;
+    if (action == 0) mc_h.pointer_owner = t->id;
+    mc_buf_fmt(q->out, "{\n  \"delivered\": true,\n  \"route\": \"%s\",\n  \"changed\": %s\n}\n",
+               route, changed ? "true" : "false");
 }
 
 /* Run one cli request. Returns 1 when the reply is ready, 0 when it waits (C keeps it). */
@@ -432,12 +625,18 @@ static int mc_cli(mc_req *q, mc_conn *c) {
         mc_buf_fmt(q->out, "{\n  \"sent_keys\": %d\n}\n", o.npos);
         return 1;
     }
+    if (!strcmp(verb, "send-mouse") || !strcmp(verb, "send-ui-mouse") || !strcmp(verb, "send-wheel") ||
+        !strcmp(verb, "cancel-pointer")) {
+        mc_cli_pointer(q, verb, &o);
+        return 1;
+    }
     if (!strcmp(verb, "screenshot-pane")) {
         char why[512];
         long ns = 0;
         if (!o.output) { mc_fail(q, "cli", "screenshot-pane needs --output PATH"); return 1; }
         if (!mc_window_attached(&mc_h.win)) { mc_fail(q, "cli", "the window is detached; attach-gui first"); return 1; }
         if (!(t = mc_target(q, o.target))) return 1;
+        mc_host_view(t);
         if (mc_window_screenshot(&mc_h.win, t->scr, t->id, o.output, &ns, why, (int)sizeof why) < 0) {
             mc_fail(q, "cli", "%s", why);
             return 1;
@@ -495,6 +694,7 @@ static int mc_cli(mc_req *q, mc_conn *c) {
         if (verb[5] == 'p' && vt_screen_mode(t->scr, VT_MODE_BRACKETED_PASTE)) {
             mc_tab_send(t, "\033[200~", 6); mc_tab_send(t, text.p, text.n); mc_tab_send(t, "\033[201~", 6);
         } else mc_tab_send(t, text.p, text.n);
+        mc_mouse_to_bottom(&t->m);
         mc_buf_fmt(q->out, "{\n  \"sent_bytes\": %ld\n}\n", text.n);
         mc_buf_free(&text);
         return 1;
@@ -506,7 +706,8 @@ static int mc_cli(mc_req *q, mc_conn *c) {
         for (i = 0; i < o.npos; i++)
             if (!mc_key_bytes(o.pos[i], t, &bytes)) { mc_fail(q, "cli", "unknown key \"%s\"", o.pos[i]); mc_buf_free(&bytes); return 1; }
         mc_tab_send(t, bytes.p, bytes.n);
-        mc_buf_fmt(q->out, "{\n  \"sent_bytes\": %ld\n}\n", bytes.n);
+        mc_mouse_to_bottom(&t->m);   /* Rust: control keys return to the live view */
+        mc_buf_fmt(q->out, "{\n  \"sent_keys\": %d\n}\n", o.npos);   /* Rust counts keys */
         mc_buf_free(&bytes);
         return 1;
     }

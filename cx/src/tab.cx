@@ -12,6 +12,7 @@
 #pragma cx use sys.sysinfo
 #pragma cx use vt.screen
 #pragma cx use mc.buf
+#pragma cx use mc.mouse
 #pragma cx use sys.sysinfo
 
 enum { MC_TAB_SCROLLBACK = 4000, MC_TAB_READ = 65536, MC_TAB_NO_SLAVE = -100000 };  /* SCROLLBACK lines as Rust src/main.rs (4000) */
@@ -28,6 +29,7 @@ typedef struct {
     vt_screen *scr;
     mc_buf out;           /* bytes waiting to be written to the master */
     long fed;             /* bytes fed to the screen so far */
+    mc_mouse m;           /* pointer gesture, selection and scrollback view (M3 T3.4) */
 } mc_tab;
 
 static void mc_tab_basename(const char *path, char *dst, int cap) {
@@ -121,7 +123,11 @@ long mc_tab_pump(mc_tab *t) {
     k = sy_read_once(t->master, mc_tab_rbuf, sizeof mc_tab_rbuf);
     if (k == -EAGAIN || k == -EINTR) return 0;
     if (k <= 0) return -1;   /* EOF or EIO: the slave side is gone */
-    vt_screen_feed(t->scr, mc_tab_rbuf, k);
+    {
+        long before = vt_screen_scrollback(t->scr) + vt_screen_dropped(t->scr);
+        vt_screen_feed(t->scr, mc_tab_rbuf, k);
+        mc_mouse_output(&t->m, t->scr, (int)(vt_screen_scrollback(t->scr) + vt_screen_dropped(t->scr) - before));
+    }
     t->fed += k;
     while ((r = vt_screen_take_reply(t->scr, reply, sizeof reply)) > 0) mc_tab_send(t, reply, r);
     return k;
