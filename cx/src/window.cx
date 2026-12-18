@@ -23,6 +23,17 @@
 
 enum { MC_WINDOW_FONT_PX = 15, MC_WINDOW_FONT_MIN = 8, MC_WINDOW_FONT_MAX = 36 };   /* Rust clamp_font_size */
 
+/* Frame counters since the last reset-perf-stats (Rust perf.rs PerfStats). */
+typedef struct {
+    long frames;                     /* presents that painted something */
+    long render_last_us, render_total_us, render_max_us;
+    long full_frames, partial_frames;
+    long dirty_pixels, frame_pixels; /* pixels blitted, pixels of the frames they belong to */
+    long present_ok, present_fail;
+    long present_last_ns, present_total_ns, present_max_ns;
+    long full_pixels, partial_pixels;
+} mc_perf;
+
 typedef struct {
     gu_window win;
     mc_paint paint;
@@ -32,6 +43,7 @@ typedef struct {
     int win_w, win_h;          /* client area as the window system last reported it */
     int font_px;               /* font size (Ctrl+wheel zoom), kept across detach */
     long blink_at;             /* when the cursor blink last flipped (ms) */
+    mc_perf perf;
     long rows_blitted, presents;
 } mc_window;
 
@@ -194,10 +206,14 @@ void mc_window_blink_reset(mc_window *w, long now) {
 
 /* Paint screen S of tab ID and blit the rows that changed. Rows blitted, or -errno. */
 int mc_window_present(mc_window *w, vt_screen *s, int id) {
-    int r, n = 0, y0 = -1;
+    int r, n = 0, y0 = -1, full;
+    long t0, us, px = 0;
     if (!w->on || !s) return 0;
     if (id != w->shown) { w->paint.full = 1; w->shown = id; }
+    full = w->paint.full;
+    t0 = (long)sy_mono_ns();
     mc_paint_screen(&w->paint, s);
+    us = ((long)sy_mono_ns() - t0) / 1000;
     /* blit runs of consecutive painted rows as one rectangle */
     for (r = 0; r <= w->paint.rows; r++) {
         int marked = r < w->paint.rows && w->paint.mark[r];
@@ -205,8 +221,9 @@ int mc_window_present(mc_window *w, vt_screen *s, int id) {
         if (!marked && y0 >= 0) {
             int rc = gu_blit(&w->win, w->paint.px + (long)y0 * w->paint.cell_h * w->paint.w, w->paint.w,
                              0, y0 * w->paint.cell_h, w->paint.w, (r - y0) * w->paint.cell_h);
-            if (rc < 0) return rc;
+            if (rc < 0) { w->perf.present_fail++; return rc; }
             n += r - y0;
+            px += (long)(r - y0) * w->paint.cell_h * w->paint.w;
             y0 = -1;
         }
         if (marked) w->paint.mark[r] = 0;
@@ -214,15 +231,27 @@ int mc_window_present(mc_window *w, vt_screen *s, int id) {
     if (w->paint.margin) {   /* the background below the last row */
         int top = w->paint.rows * w->paint.cell_h;
         int rc = gu_blit(&w->win, w->paint.px + (long)top * w->paint.w, w->paint.w, 0, top, w->paint.w, w->paint.h - top);
-        if (rc < 0) return rc;
+        if (rc < 0) { w->perf.present_fail++; return rc; }
         w->paint.margin = 0;
+        px += (long)(w->paint.h - top) * w->paint.w;
         n++;
     }
     if (n) {
+        long ns, fpx = (long)w->paint.w * w->paint.h;
         int rc = gu_flush(&w->win);
-        if (rc < 0) return rc;
+        mc_perf *p = &w->perf;
+        if (rc < 0) { p->present_fail++; return rc; }
+        ns = (long)sy_mono_ns() - t0 - us * 1000;
         w->rows_blitted += n;
         w->presents++;
+        p->frames++;
+        p->render_last_us = us; p->render_total_us += us;
+        if (us > p->render_max_us) p->render_max_us = us;
+        if (full) { p->full_frames++; p->full_pixels += px; } else { p->partial_frames++; p->partial_pixels += px; }
+        p->dirty_pixels += px; p->frame_pixels += fpx;
+        p->present_ok++;
+        p->present_last_ns = ns; p->present_total_ns += ns;
+        if (ns > p->present_max_ns) p->present_max_ns = ns;
     }
     return n;
 }

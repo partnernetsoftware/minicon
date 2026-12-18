@@ -53,6 +53,7 @@ typedef struct {
     mc_window win;        /* the one window (M3); detached when win.on is 0 */
     int pointer_owner;    /* @ID holding a send-mouse press, 0 none (Rust control_pointer_owner) */
     int paste_tab;        /* @ID waiting for the clipboard text of a right click, 0 none */
+    long pty_drained, control_requests;   /* perf-stats counters since the last reset */
 } mc_host;
 
 static mc_host mc_h;
@@ -379,7 +380,7 @@ static const char *mc_cli_usage =
     "       --target self uses this Console child's MINICON_TAB_ID\n";
 
 static const char *mc_cli_windowed[] = {
-    "ui-snapshot", "perf-stats", "reset-perf-stats", "send-ui-ime", 0
+    "ui-snapshot", "send-ui-ime", 0
 };
 
 /* Options shared by the cli verbs: --target, --timeout-ms, --parent, --file, --max-bytes,
@@ -646,6 +647,37 @@ static int mc_cli(mc_req *q, mc_conn *c) {
         mc_cli_pointer(q, verb, &o);
         return 1;
     }
+    if (!strcmp(verb, "perf-stats") || !strcmp(verb, "reset-perf-stats")) {
+        mc_perf *p = &mc_h.win.perf;
+        if (!mc_window_attached(&mc_h.win)) { mc_fail(q, "cli", "the window is detached; attach-gui first"); return 1; }
+        if (verb[0] == 'r') {
+            memset(p, 0, sizeof *p);
+            mc_h.pty_drained = mc_h.control_requests = 0;
+            mc_buf_str(q->out, "{\n  \"reset\": true\n}\n");
+            return 1;
+        }
+        /* Rust perf.rs field names; the browser and host-copy paths do not exist here (0). */
+        mc_buf_fmt(q->out, "{\n  \"frames\": %ld,\n  \"observed_frames\": %ld,\n  \"render_last_us\": %ld,\n"
+                   "  \"render_average_us\": %ld,\n  \"render_max_us\": %ld,\n  \"pty_drained_bytes\": %ld,\n"
+                   "  \"pty_budget_yields\": 0,\n  \"control_requests\": %ld,\n  \"control_budget_yields\": 0,\n",
+                   p->frames, p->frames, p->render_last_us, p->frames ? p->render_total_us / p->frames : 0,
+                   p->render_max_us, mc_h.pty_drained, mc_h.control_requests);
+        mc_buf_fmt(q->out, "  \"control_dispatch_wait_samples\": 0,\n  \"control_dispatch_wait_last_us\": 0,\n"
+                   "  \"control_dispatch_wait_max_us\": 0,\n  \"browser_native_create_supported\": false,\n"
+                   "  \"browser_native_create_count\": 0,\n  \"browser_native_create_failures\": 0,\n"
+                   "  \"browser_native_create_last_us\": 0,\n  \"browser_native_create_max_us\": 0,\n");
+        mc_buf_fmt(q->out, "  \"full_candidate_frames\": %ld,\n  \"partial_candidate_frames\": %ld,\n"
+                   "  \"dirty_pixels\": %ld,\n  \"frame_pixels\": %ld,\n  \"host_direct_frames\": %ld,\n"
+                   "  \"host_copy_frames\": 0,\n  \"host_copy_pixels\": 0,\n  \"discarded_capture_frames\": 0,\n",
+                   p->full_frames, p->partial_frames, p->dirty_pixels, p->frame_pixels, p->frames);
+        mc_buf_fmt(q->out, "  \"present_count\": %ld,\n  \"present_success\": %ld,\n  \"present_failure\": %ld,\n"
+                   "  \"last_ns\": %ld,\n  \"total_ns\": %ld,\n  \"max_ns\": %ld,\n  \"full_pixels\": %ld,\n"
+                   "  \"partial_pixels\": %ld,\n  \"requested_full_pixels\": %ld,\n  \"requested_partial_pixels\": %ld\n}\n",
+                   p->present_ok + p->present_fail, p->present_ok, p->present_fail, p->present_last_ns,
+                   p->present_total_ns, p->present_max_ns, p->full_pixels, p->partial_pixels, p->full_pixels,
+                   p->partial_pixels);
+        return 1;
+    }
     if (!strcmp(verb, "screenshot-pane")) {
         char why[512];
         long ns = 0;
@@ -884,6 +916,7 @@ static void mc_conn_request(mc_conn *c) {
     if (r == 0) { mc_buf_free(&store); return; }
     memset(&q, 0, sizeof q);
     q.out = &out; q.err = &err;
+    mc_h.control_requests++;
     if (r < 0 || argc < 1) { mc_buf_str(&err, "minicon: malformed control request\n"); q.rc = 2; }
     else {
         q.argc = argc; q.argv = argv; q.at = 1;
@@ -1088,7 +1121,11 @@ int mc_host_run(const char *control, char **argv, char **shell_argv, const char 
                 if (!t || t->master != pf[i].fd) continue;
                 if (pf[i].revents & SY_POLLOUT) mc_tab_flush(t);
                 if (pf[i].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR))
-                    if (mc_tab_pump(t) < 0) { sy_close(t->master); t->master = -1; }
+                {
+                    long k = mc_tab_pump(t);
+                    if (k < 0) { sy_close(t->master); t->master = -1; }
+                    else mc_h.pty_drained += k;
+                }
             }
         }
         mc_host_window_events();

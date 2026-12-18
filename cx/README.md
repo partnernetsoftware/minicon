@@ -70,7 +70,9 @@ system paths. Window cases: `xvfb-run -a cx.com cx/tests/parity.cx -- --bin B cx
 row; copied to the clipboard), right click copy or paste, wheel through scrollback or as cursor
 keys on the alternate screen. The frame shows the DECSCUSR cursor style (block, underline, bar;
 odd styles blink every 530 ms like Rust), the selection and the scrollback view. `send-wheel --ctrl` zooms the font (8 to 36
-px) and regrids. `send-ui-ime`, `ui-snapshot` and `perf-stats` still refuse.
+px) and regrids. `perf-stats` / `reset-perf-stats` count frames, render and present time, pixels,
+pty bytes and requests under Rust's field names. `send-ui-ime` and `ui-snapshot` (Rust host UI
+geometry, M4) still refuse.
 Tabs open their pty slave with `sy_pty_slave` (O_NOCTTY, G23), so a host started as a session
 leader (`setsid minicon ...`) keeps no controlling terminal.
 

@@ -1,0 +1,29 @@
+# M3: perf-stats / reset-perf-stats (Rust src/perf.rs field names). Rust 0.2.26 measured: both
+# refuse while detached; attached, perf-stats lists frame, render, present and pty counters, and
+# reset-perf-stats answers "reset": true and starts them again (no request counted before it).
+start --cols 80 --rows 24 -e /bin/sh
+cli perf-stats
+rc 2
+has the window is detached; attach-gui first
+cli reset-perf-stats
+rc 2
+cli attach-gui
+rc 0
+sleep 300
+cli reset-perf-stats
+rc 0
+has "reset": true
+cli send-text echo\sPERF$((6*7))\n
+cli capture-pane
+poll 5000 PERF42
+sleep 300
+cli perf-stats
+rc 0
+has "frames":
+has "render_max_us":
+has "present_success":
+has "present_failure": 0
+has "dirty_pixels":
+has "pty_drained_bytes":
+lacks "pty_drained_bytes": 0,
+lacks "present_count": 0,
