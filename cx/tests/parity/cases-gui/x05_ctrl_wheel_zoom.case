@@ -1,0 +1,21 @@
+# M3: send-wheel --ctrl zooms the font one pixel per notch (at most 64), clamped to 8..36 px
+# (Rust zoom_font / clamp_font_size, default 15); the grid that fits the window follows.
+# Rust 0.2.26 measured: +3 -> 3; -100 -> -10 (18 to 8); -1 at 8 -> 0, unchanged; +50 -> 28 (to 36).
+start --cols 80 --rows 24 -e /bin/sh
+cli attach-gui
+rc 0
+cli send-wheel --column 1 --row 1 --notches 3 --ctrl
+rc 0
+has "delivered_notches": 3
+has "route": "zoom"
+has "changed": true
+cli resize-window --width 400 --height 300
+rc 0
+sleep 300
+cli send-wheel --column 1 --row 1 --notches -100 --ctrl
+has "delivered_notches": -10
+cli send-wheel --column 1 --row 1 --notches -1 --ctrl
+has "delivered_notches": 0
+has "changed": false
+cli send-wheel --column 1 --row 1 --notches 50 --ctrl
+has "delivered_notches": 28

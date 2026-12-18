@@ -217,6 +217,7 @@ static void mc_host_window_events(void) {
             mc_h.paste_tab = 0;
         } else if (e.type == GU_EV_RESIZE) {
             int rows, cols;
+            mc_window_resized(&mc_h.win, e.w, e.h);
             mc_window_cells(&mc_h.win, e.w, e.h, &rows, &cols);
             if (rows != mc_h.rows || cols != mc_h.cols) { mc_h.rows = rows; mc_h.cols = cols; mc_host_regrid(); }
         } else if (e.type == GU_EV_EXPOSE) {
@@ -509,7 +510,6 @@ static void mc_cli_pointer(mc_req *q, const char *verb, mc_opts *o) {
         if (o->row < 0) { mc_fail(q, "cli", "--row requires a value"); return; }
         if (o->notches < -32768 || o->notches > 32767) { mc_fail(q, "cli", "--notches must be a signed 16-bit integer"); return; }
         if (!o->notches) { mc_fail(q, "cli", "--notches must not be zero"); return; }
-        if (o->ctrl) { mc_fail(q, "cli", "send-wheel --ctrl (font zoom) is not in this MiniCon cx build yet (plan M3)"); return; }
         if (!(t = mc_target(q, o->target))) return;
     } else {
         if (mc_cli_mouse_args(q, verb, o, &action, &button) < 0) return;
@@ -530,6 +530,14 @@ static void mc_cli_pointer(mc_req *q, const char *verb, mc_opts *o) {
         return;
     }
     row = (int)o->row; col = (int)o->column;
+    if (!strcmp(verb, "send-wheel") && o->ctrl) {
+        int rows, cols;
+        d = mc_window_zoom(&mc_h.win, (int)o->notches, &rows, &cols);
+        if (rows != mc_h.rows || cols != mc_h.cols) { mc_h.rows = rows; mc_h.cols = cols; mc_host_regrid(); }
+        mc_buf_fmt(q->out, "{\n  \"delivered_notches\": %d,\n  \"route\": \"zoom\",\n  \"changed\": %s\n}\n",
+                   d, d ? "true" : "false");
+        return;
+    }
     if (!strcmp(verb, "send-wheel")) {
         changed = mc_host_pointer_route(t, 2, 0, 0, row, col, 0, (int)o->notches, &d, &route);
         mc_buf_fmt(q->out, "{\n  \"delivered_notches\": %d,\n  \"route\": \"%s\",\n  \"changed\": %s\n}\n",

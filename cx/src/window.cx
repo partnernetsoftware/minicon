@@ -21,7 +21,7 @@
 #pragma cx use sys.time
 #pragma cx use sys.sysinfo
 
-enum { MC_WINDOW_FONT_PX = 15 };
+enum { MC_WINDOW_FONT_PX = 15, MC_WINDOW_FONT_MIN = 8, MC_WINDOW_FONT_MAX = 36 };   /* Rust clamp_font_size */
 
 typedef struct {
     gu_window win;
@@ -29,6 +29,8 @@ typedef struct {
     fg_set *fonts;
     int on;
     int shown;                 /* @ID shown in the frame, 0 none */
+    int win_w, win_h;          /* client area as the window system last reported it */
+    int font_px;               /* font size (Ctrl+wheel zoom), kept across detach */
     long rows_blitted, presents;
 } mc_window;
 
@@ -76,7 +78,8 @@ int mc_window_attach(mc_window *w, const char *title, int rows, int cols, char *
         return -ENOSYS;
     }
     if (!w->fonts) w->fonts = mc_window_load_fonts();
-    mc_paint_init(&w->paint, w->fonts, MC_WINDOW_FONT_PX);
+    if (!w->font_px) w->font_px = MC_WINDOW_FONT_PX;
+    mc_paint_init(&w->paint, w->fonts, w->font_px);
     r = mc_paint_size(&w->paint, rows, cols);
     if (r < 0) { snprintf(err, (size_t)errcap, "frame: %s", strerror(-r)); return r; }
     r = gu_open(&w->win, title, w->paint.w, w->paint.h);
@@ -86,6 +89,8 @@ int mc_window_attach(mc_window *w, const char *title, int rows, int cols, char *
         return r;
     }
     gu_size_hints(&w->win, w->paint.cell_w * 2, w->paint.cell_h, w->paint.cell_w, w->paint.cell_h, 0, 0);
+    w->win_w = w->paint.w;
+    w->win_h = w->paint.h;
     w->on = 1;
     w->shown = 0;
     return 0;
@@ -123,7 +128,39 @@ int mc_window_regrid(mc_window *w, int rows, int cols) {
 
 /* Ask the window system for a W x H client area (a RESIZE event reports what it granted). */
 int mc_window_resize(mc_window *w, int width, int height) {
-    return w->on ? gu_resize(&w->win, width, height) : 0;
+    if (!w->on) return 0;
+    w->win_w = width;
+    w->win_h = height;
+    return gu_resize(&w->win, width, height);
+}
+
+/* The window system reports a W x H client area. */
+void mc_window_resized(mc_window *w, int width, int height) {
+    w->win_w = width;
+    w->win_h = height;
+}
+
+/* Ctrl+wheel: NOTCHES steps of one pixel of font size (at most 64 steps, clamped to 8..36 px, as
+   Rust zoom_font). The cell grid that fits the window at the new size goes to *ROWS x *COLS and
+   the frame is rebuilt; the caller regrids the tabs. Returns the size change actually applied. */
+int mc_window_zoom(mc_window *w, int notches, int *rows, int *cols) {
+    int count = notches < 0 ? -notches : notches, size, before = w->font_px, r;
+    if (count < 1) count = 1;
+    if (count > 64) count = 64;
+    size = before + (notches > 0 ? count : -count);
+    if (size < MC_WINDOW_FONT_MIN) size = MC_WINDOW_FONT_MIN;
+    if (size > MC_WINDOW_FONT_MAX) size = MC_WINDOW_FONT_MAX;
+    *rows = w->paint.rows;
+    *cols = w->paint.cols;
+    if (!w->on || size == before) return 0;
+    w->font_px = size;
+    mc_paint_free(&w->paint);
+    mc_paint_init(&w->paint, w->fonts, size);
+    mc_window_cells(w, w->win_w, w->win_h, rows, cols);
+    r = mc_paint_size(&w->paint, *rows, *cols);
+    if (r < 0) { mc_window_detach(w); return size - before; }   /* no frame: the sessions go on */
+    gu_size_hints(&w->win, w->paint.cell_w * 2, w->paint.cell_h, w->paint.cell_w, w->paint.cell_h, 0, 0);
+    return size - before;
 }
 
 /* Repaint everything next time (expose, tab switch). */
