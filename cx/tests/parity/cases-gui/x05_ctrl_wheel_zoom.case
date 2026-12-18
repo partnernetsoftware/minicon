@@ -19,3 +19,8 @@ has "delivered_notches": 0
 has "changed": false
 cli send-wheel --column 1 --row 1 --notches 50 --ctrl
 has "delivered_notches": 28
+# the frame is the window's client area, cells or not (Rust screenshot-pane: 400 x 300)
+cli screenshot-pane --output {dir}/zoom.png
+rc 0
+has "width": 400
+has "height": 300

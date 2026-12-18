@@ -32,6 +32,7 @@ typedef struct {
     int sel_r0, sel_c0, sel_r1, sel_c1; /* selection in view rows, normalized; sel_r0 < 0: none */
     int cur_style;              /* DECSCUSR style last painted */
     int painted_view, painted_sel[4];
+    int margin;                 /* the strip below the last row was repainted (presenter blits it) */
 } mc_paint;
 
 static const uint32_t mc_paint_std_ansi[16] = {
@@ -116,14 +117,19 @@ void mc_paint_free(mc_paint *p) {
     p->mark = 0;
 }
 
-/* Size the framebuffer for ROWS x COLS cells; everything is repainted next. 0 or -ENOMEM. */
-int mc_paint_size(mc_paint *p, int rows, int cols) {
+/* Size the framebuffer for ROWS x COLS cells inside a frame of at least FW x FH pixels (the
+   window's client area; the part outside the cells shows the background, as Rust's window does).
+   Everything is repainted next. 0 or -ENOMEM. */
+int mc_paint_frame(mc_paint *p, int rows, int cols, int fw, int fh) {
     long n;
     uint32_t *px;
     unsigned char *mark;
+    int w, h;
     if (rows < 1 || cols < 1) return -EINVAL;
-    if (rows == p->rows && cols == p->cols && p->px) return 0;
-    n = (long)rows * p->cell_h * cols * p->cell_w;
+    w = cols * p->cell_w > fw ? cols * p->cell_w : fw;
+    h = rows * p->cell_h > fh ? rows * p->cell_h : fh;
+    if (rows == p->rows && cols == p->cols && w == p->w && h == p->h && p->px) return 0;
+    n = (long)w * h;
     px = mm_alloc((size_t)n * sizeof *px);
     mark = mm_alloc((size_t)rows);
     if (!px || !mark) { mm_free(px); mm_free(mark); return -ENOMEM; }
@@ -134,12 +140,15 @@ int mc_paint_size(mc_paint *p, int rows, int cols) {
     p->mark = mark;
     p->rows = rows;
     p->cols = cols;
-    p->w = cols * p->cell_w;
-    p->h = rows * p->cell_h;
+    p->w = w;
+    p->h = h;
     p->full = 1;
     p->cur_row = -1;
     return 0;
 }
+
+/* Size the framebuffer for exactly ROWS x COLS cells. 0 or -ENOMEM. */
+int mc_paint_size(mc_paint *p, int rows, int cols) { return mc_paint_frame(p, rows, cols, 0, 0); }
 
 static void mc_paint_fill(mc_paint *p, int x, int y, int w, int h, uint32_t c) {
     int i, j;
@@ -247,6 +256,10 @@ int mc_paint_screen(mc_paint *p, vt_screen *s) {
         for (r = 0; r < p->rows; r++) if (vt_screen_dirty(s, r)) { p->full = 1; break; }
     for (r = 0; r < p->rows; r++) {
         int cursor_row = moved && ((p->cur_shown && r == p->cur_row) || (show && r == cr));
+        if (p->full && r == 0 && p->h > p->rows * p->cell_h) {
+            mc_paint_fill(p, 0, p->rows * p->cell_h, p->w, p->h - p->rows * p->cell_h, p->bg);
+            p->margin = 1;
+        }
         if (p->full || vt_screen_dirty(s, r) || cursor_row) {
             mc_paint_row(p, s, r);
             p->mark[r] = 1;

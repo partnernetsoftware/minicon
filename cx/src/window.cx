@@ -123,7 +123,7 @@ void mc_window_cells(const mc_window *w, int width, int height, int *rows, int *
 /* The frame follows a new cell grid (after a resize); the next present repaints everything. */
 int mc_window_regrid(mc_window *w, int rows, int cols) {
     if (!w->on) return 0;
-    return mc_paint_size(&w->paint, rows, cols);
+    return mc_paint_frame(&w->paint, rows, cols, w->win_w, w->win_h);
 }
 
 /* Ask the window system for a W x H client area (a RESIZE event reports what it granted). */
@@ -157,7 +157,7 @@ int mc_window_zoom(mc_window *w, int notches, int *rows, int *cols) {
     mc_paint_free(&w->paint);
     mc_paint_init(&w->paint, w->fonts, size);
     mc_window_cells(w, w->win_w, w->win_h, rows, cols);
-    r = mc_paint_size(&w->paint, *rows, *cols);
+    r = mc_paint_frame(&w->paint, *rows, *cols, w->win_w, w->win_h);
     if (r < 0) { mc_window_detach(w); return size - before; }   /* no frame: the sessions go on */
     gu_size_hints(&w->win, w->paint.cell_w * 2, w->paint.cell_h, w->paint.cell_w, w->paint.cell_h, 0, 0);
     return size - before;
@@ -184,6 +184,13 @@ int mc_window_present(mc_window *w, vt_screen *s, int id) {
             y0 = -1;
         }
         if (marked) w->paint.mark[r] = 0;
+    }
+    if (w->paint.margin) {   /* the background below the last row */
+        int top = w->paint.rows * w->paint.cell_h;
+        int rc = gu_blit(&w->win, w->paint.px + (long)top * w->paint.w, w->paint.w, 0, top, w->paint.w, w->paint.h - top);
+        if (rc < 0) return rc;
+        w->paint.margin = 0;
+        n++;
     }
     if (n) {
         int rc = gu_flush(&w->win);

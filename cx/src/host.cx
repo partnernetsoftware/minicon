@@ -220,6 +220,7 @@ static void mc_host_window_events(void) {
             mc_window_resized(&mc_h.win, e.w, e.h);
             mc_window_cells(&mc_h.win, e.w, e.h, &rows, &cols);
             if (rows != mc_h.rows || cols != mc_h.cols) { mc_h.rows = rows; mc_h.cols = cols; mc_host_regrid(); }
+            else mc_window_regrid(&mc_h.win, rows, cols);   /* same grid, new frame size */
         } else if (e.type == GU_EV_EXPOSE) {
             mc_window_damage_all(&mc_h.win);
         } else if (e.type == GU_EV_CLOSE) {
@@ -581,6 +582,7 @@ static int mc_cli(mc_req *q, mc_conn *c) {
             }
             mc_window_cells(&mc_h.win, (int)o.width, (int)o.height, &i, &mc_h.cols);
             mc_h.rows = i;
+            mc_window_resized(&mc_h.win, (int)o.width, (int)o.height);
             mc_host_regrid();
             mc_window_resize(&mc_h.win, (int)o.width, (int)o.height);
             mc_buf_fmt(q->out, "{\n  \"width\": %ld,\n  \"height\": %ld,\n  \"cols\": %d,\n  \"rows\": %d\n}\n",
@@ -592,6 +594,8 @@ static int mc_cli(mc_req *q, mc_conn *c) {
             return 1;
         }
         mc_h.cols = (int)o.cols; mc_h.rows = (int)o.rows;
+        if (mc_window_attached(&mc_h.win))   /* the window shrinks or grows to the cells */
+            mc_window_resized(&mc_h.win, mc_h.cols * mc_h.win.paint.cell_w, mc_h.rows * mc_h.win.paint.cell_h);
         mc_host_regrid();
         if (mc_window_attached(&mc_h.win)) mc_window_resize(&mc_h.win, mc_h.win.paint.w, mc_h.win.paint.h);
         mc_buf_fmt(q->out, "{\n  \"cols\": %d,\n  \"rows\": %d\n}\n", mc_h.cols, mc_h.rows);
